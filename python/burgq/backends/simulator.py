@@ -5,6 +5,8 @@ from __future__ import annotations
 from burgq import _burgq_core
 from burgq.backends.base import BackendCapabilities, ExecutionResult, QuantumBackend, VJPResult
 
+_UNSET: object = object()
+
 
 class RustSimulatorBackend(QuantumBackend):
     """Exact statevector & deterministic QWC shot simulator executed in Rust with Rayon."""
@@ -183,10 +185,10 @@ class NoisySimulatorBackend(QuantumBackend):
         circuit: _burgq_core.CircuitSpec,
         batch_inputs: list[list[float]],
         weights: list[float],
-        shots: int | None = None,
+        shots: int | None | object = _UNSET,
         seed: int = 42,
     ) -> ExecutionResult:
-        eff_shots = shots if shots is not None else self.default_shots
+        eff_shots = self.default_shots if shots is _UNSET else shots  # type: ignore[assignment]
         exps, meta = _burgq_core.run_batch_forward(
             circuit,
             batch_inputs,
@@ -217,13 +219,13 @@ class NoisySimulatorBackend(QuantumBackend):
         grad_outputs: list[list[float]],
         method: str = "parameter_shift",
         compute_input_grad: bool = True,
-        shots: int | None = None,
+        shots: int | None | object = _UNSET,
         seed: int = 42,
         epsilon: float = 1e-6,
         perturbation: float = 0.05,
         spsa_samples: int = 4,
     ) -> VJPResult:
-        eff_shots = shots if shots is not None else self.default_shots
+        eff_shots = self.default_shots if shots is _UNSET else shots  # type: ignore[assignment]
         resolved = "parameter_shift" if method.lower() == "auto" else method.lower()
         gw, gx, meta = _burgq_core.run_batch_vjp(
             circuit,

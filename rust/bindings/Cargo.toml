@@ -20,6 +20,7 @@ burgq-compiler.workspace = true
 burgq-backends.workspace = true
 burgq-scheduler.workspace = true
 burgq-serialization.workspace = true
+burgq-mps.workspace = true
 burgq-runtime.workspace = true
 pyo3.workspace = true
 serde_json.workspace = true

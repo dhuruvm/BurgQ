@@ -14,9 +14,281 @@ from burgq.compiler import CompiledCircuitArtifact, build_circuit_spec, compile_
 from burgq.errors import IncompatibleGradientError
 from burgq.layers.encodings import AngleEncoding, AngleScaling
 
+_LAYER_REGISTRY: dict[int, QuantumLayer] = {}
+_LAYER_ID_COUNTER = 0
+_CUSTOM_OP_REGISTERED = False
+
+
+def _register_layer_handle(layer: QuantumLayer) -> int:
+    global _LAYER_ID_COUNTER
+    _LAYER_ID_COUNTER += 1
+    hid = _LAYER_ID_COUNTER
+    _LAYER_REGISTRY[hid] = layer
+    return hid
+
+
+def _exec_forward_numpy_or_backend(
+    layer_ref: QuantumLayer,
+    x_cpu: torch.Tensor,
+    w_cpu: torch.Tensor,
+    seed: int,
+) -> tuple[torch.Tensor, int, int, int, int, int]:
+    """Run forward pass using zero-`.tolist()` Rust bytes fast-path when possible."""
+    bsz = int(x_cpu.shape[0])
+    n_obs = layer_ref.out_features
+    chunk_size = layer_ref.micro_batch_size or max(1, bsz)
+
+    # Zero-`.tolist()` flat bytes path for RustSimulatorBackend / NoisySimulatorBackend (unmitigated)
+    from burgq.backends.simulator import NoisySimulatorBackend, RustSimulatorBackend
+
+    if layer_ref.mitigator is None and isinstance(layer_ref.backend, (RustSimulatorBackend, NoisySimulatorBackend)):
+        noise = layer_ref.backend.noise_config if isinstance(layer_ref.backend, NoisySimulatorBackend) else None
+        eff_shots = layer_ref.shots if isinstance(layer_ref.backend, RustSimulatorBackend) else (
+            layer_ref.backend.default_shots if layer_ref.shots is None and isinstance(layer_ref.backend, NoisySimulatorBackend) and layer_ref._explicit_shots_unset else layer_ref.shots
+        )
+        w_bytes = w_cpu.numpy().tobytes()
+        chunks_out: list[torch.Tensor] = []
+        fwd_circs = 0
+        tot_shots = 0
+        t_us = 0
+        depth = layer_ref.circuit.depth
+        two_q = layer_ref.circuit.two_qubit_gates
+        for start in range(0, bsz, chunk_size):
+            end = min(bsz, start + chunk_size)
+            c_sz = end - start
+            x_bytes = x_cpu[start:end].numpy().tobytes()
+            raw_out, meta = _burgq_core.run_batch_forward_bytes(
+                layer_ref.circuit,
+                x_bytes,
+                c_sz,
+                w_bytes,
+                shots=eff_shots,
+                noise=noise,
+                seed=seed + start,
+            )
+            t_chunk = torch.frombuffer(bytearray(raw_out), dtype=torch.float64).reshape(c_sz, n_obs)
+            chunks_out.append(t_chunk)
+            fwd_circs += int(meta.forward_circuits)
+            tot_shots += int(meta.total_shots)
+            t_us += int(meta.execution_time_us)
+            depth = max(depth, int(meta.circuit_depth))
+            two_q = max(two_q, int(meta.two_qubit_gates))
+        return torch.cat(chunks_out, dim=0), fwd_circs, tot_shots, t_us, depth, two_q
+
+    batch_inputs = x_cpu.tolist()
+    weight_list = w_cpu.tolist()
+    expectations: list[list[float]] = []
+    fwd_circs = 0
+    tot_shots = 0
+    t_us = 0
+    depth = layer_ref.circuit.depth
+    two_q = layer_ref.circuit.two_qubit_gates
+    exec_backend: Any = layer_ref._effective_backend
+    for start in range(0, len(batch_inputs), chunk_size):
+        chunk = batch_inputs[start : start + chunk_size]
+        res = exec_backend.execute_batch_forward(
+            layer_ref.circuit,
+            chunk,
+            weight_list,
+            shots=layer_ref.shots,
+            seed=seed + start,
+        )
+        expectations.extend(res.expectations)
+        fwd_circs += int(res.forward_circuits)
+        tot_shots += int(res.total_shots)
+        t_us += int(res.execution_time_us)
+        depth = max(depth, int(res.circuit_depth))
+        two_q = max(two_q, int(res.two_qubit_gates))
+    return torch.tensor(expectations, dtype=torch.float64), fwd_circs, tot_shots, t_us, depth, two_q
+
+
+def _exec_vjp_numpy_or_backend(
+    layer_ref: QuantumLayer,
+    x_cpu: torch.Tensor,
+    w_cpu: torch.Tensor,
+    go_cpu: torch.Tensor,
+    compute_input_grad: bool,
+    seed: int,
+) -> tuple[torch.Tensor, torch.Tensor | None, int, int, int]:
+    """Run chunked VJP using zero-`.tolist()` Rust bytes fast-path when possible."""
+    bsz = int(x_cpu.shape[0])
+    n_w = layer_ref.num_weights
+    n_x = layer_ref.num_inputs
+    chunk_size = layer_ref.micro_batch_size or max(1, bsz)
+
+    from burgq.backends.simulator import NoisySimulatorBackend, RustSimulatorBackend
+
+    if layer_ref.mitigator is None and isinstance(layer_ref.backend, (RustSimulatorBackend, NoisySimulatorBackend)):
+        noise = layer_ref.backend.noise_config if isinstance(layer_ref.backend, NoisySimulatorBackend) else None
+        resolved = layer_ref.gradient_method
+        w_bytes = w_cpu.numpy().tobytes()
+        grad_w_acc = torch.zeros(n_w, dtype=torch.float64)
+        grad_x_chunks: list[torch.Tensor] = []
+        bwd_circs = 0
+        tot_shots = 0
+        t_us = 0
+        for start in range(0, bsz, chunk_size):
+            end = min(bsz, start + chunk_size)
+            c_sz = end - start
+            x_bytes = x_cpu[start:end].numpy().tobytes()
+            go_bytes = go_cpu[start:end].numpy().tobytes()
+            gw_b, gx_b, meta = _burgq_core.run_batch_vjp_bytes(
+                layer_ref.circuit,
+                x_bytes,
+                c_sz,
+                w_bytes,
+                go_bytes,
+                method=resolved,
+                compute_input_grad=compute_input_grad,
+                shots=layer_ref.shots,
+                noise=noise,
+                seed=seed + start,
+                epsilon=layer_ref.fd_epsilon,
+                perturbation=layer_ref.spsa_perturbation,
+                spsa_samples=layer_ref.spsa_samples,
+            )
+            grad_w_acc += torch.frombuffer(bytearray(gw_b), dtype=torch.float64)
+            if compute_input_grad and gx_b is not None:
+                grad_x_chunks.append(torch.frombuffer(bytearray(gx_b), dtype=torch.float64).reshape(c_sz, n_x))
+            bwd_circs += int(meta.backward_circuits)
+            tot_shots += int(meta.total_shots)
+            t_us += int(meta.execution_time_us)
+        grad_x = torch.cat(grad_x_chunks, dim=0) if (compute_input_grad and grad_x_chunks) else None
+        return grad_w_acc, grad_x, bwd_circs, tot_shots, t_us
+
+    # Chunked fallback for mitigated wrapper, Q#, hardware twin, and live QPUs
+    exec_backend: Any = layer_ref._effective_backend
+    x_list = x_cpu.tolist()
+    w_list = w_cpu.tolist()
+    go_list = go_cpu.tolist()
+    grad_w_acc = torch.zeros(n_w, dtype=torch.float64)
+    grad_x_rows: list[list[float]] = []
+    bwd_circs = 0
+    tot_shots = 0
+    t_us = 0
+    for start in range(0, bsz, chunk_size):
+        end = min(bsz, start + chunk_size)
+        vjp = exec_backend.execute_batch_vjp(
+            layer_ref.circuit,
+            x_list[start:end],
+            w_list,
+            go_list[start:end],
+            method=layer_ref.gradient_method,
+            compute_input_grad=compute_input_grad,
+            shots=layer_ref.shots,
+            seed=seed + start,
+            epsilon=layer_ref.fd_epsilon,
+            perturbation=layer_ref.spsa_perturbation,
+            spsa_samples=layer_ref.spsa_samples,
+        )
+        grad_w_acc += torch.tensor(vjp.grad_weights, dtype=torch.float64)
+        if compute_input_grad and vjp.grad_inputs is not None:
+            grad_x_rows.extend(vjp.grad_inputs)
+        bwd_circs += int(vjp.backward_circuits)
+        tot_shots += int(vjp.total_shots)
+        t_us += int(vjp.execution_time_us)
+    grad_x = torch.tensor(grad_x_rows, dtype=torch.float64) if (compute_input_grad and grad_x_rows) else None
+    return grad_w_acc, grad_x, bwd_circs, tot_shots, t_us
+
+
+def _ensure_custom_op_registered() -> bool:
+    global _CUSTOM_OP_REGISTERED
+    if _CUSTOM_OP_REGISTERED:
+        return True
+    if not hasattr(torch, "library") or not hasattr(torch.library, "custom_op"):
+        return False
+
+    @torch.library.custom_op("burgq::quantum_layer_exec", mutates_args=())
+    def _quantum_layer_exec(
+        x_2d: torch.Tensor,
+        weights: torch.Tensor,
+        layer_handle: int,
+        seed: int,
+    ) -> torch.Tensor:
+        layer_ref = _LAYER_REGISTRY[layer_handle]
+        x_cpu = x_2d.detach().to(device="cpu", dtype=torch.float64).contiguous()
+        w_cpu = weights.detach().to(device="cpu", dtype=torch.float64).contiguous()
+        layer_ref._last_x_angles = x_cpu.detach().clone()
+        out_cpu, fwd_circs, tot_shots, t_us, depth, two_q = _exec_forward_numpy_or_backend(
+            layer_ref, x_cpu, w_cpu, seed
+        )
+        layer_ref.execution_tracker.record_forward(
+            circuits=fwd_circs, shots=tot_shots, time_us=t_us, depth=depth, two_qubit_gates=two_q
+        )
+        return out_cpu.to(dtype=x_2d.dtype, device=x_2d.device)
+
+    @_quantum_layer_exec.register_fake
+    def _quantum_layer_exec_fake(
+        x_2d: torch.Tensor,
+        weights: torch.Tensor,
+        layer_handle: int,
+        seed: int,
+    ) -> torch.Tensor:
+        del weights, seed
+        layer_ref = _LAYER_REGISTRY[layer_handle]
+        return x_2d.new_empty((x_2d.shape[0], layer_ref.out_features))
+
+    @torch.library.custom_op("burgq::quantum_layer_bwd", mutates_args=())
+    def _quantum_layer_bwd(
+        grad_output: torch.Tensor,
+        x_2d: torch.Tensor,
+        weights: torch.Tensor,
+        layer_handle: int,
+        seed: int,
+        compute_input_grad: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        layer_ref = _LAYER_REGISTRY[layer_handle]
+        x_cpu = x_2d.detach().to(device="cpu", dtype=torch.float64).contiguous()
+        w_cpu = weights.detach().to(device="cpu", dtype=torch.float64).contiguous()
+        go_cpu = grad_output.detach().to(device="cpu", dtype=torch.float64).contiguous()
+        grad_w_cpu, grad_x_cpu, bwd_circs, tot_shots, t_us = _exec_vjp_numpy_or_backend(
+            layer_ref, x_cpu, w_cpu, go_cpu, compute_input_grad, seed
+        )
+        layer_ref.execution_tracker.record_backward(circuits=bwd_circs, shots=tot_shots, time_us=t_us)
+        grad_w = grad_w_cpu.to(dtype=weights.dtype, device=weights.device)
+        if compute_input_grad and grad_x_cpu is not None:
+            grad_x = grad_x_cpu.to(dtype=x_2d.dtype, device=x_2d.device)
+        else:
+            grad_x = x_2d.new_zeros(x_2d.shape)
+        return grad_x, grad_w
+
+    @_quantum_layer_bwd.register_fake
+    def _quantum_layer_bwd_fake(
+        grad_output: torch.Tensor,
+        x_2d: torch.Tensor,
+        weights: torch.Tensor,
+        layer_handle: int,
+        seed: int,
+        compute_input_grad: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        del grad_output, layer_handle, seed, compute_input_grad
+        return x_2d.new_empty(x_2d.shape), weights.new_empty(weights.shape)
+
+    def _setup_context(ctx: Any, inputs: tuple[Any, ...], output: torch.Tensor) -> None:
+        del output
+        x_2d, weights, layer_handle, seed = inputs
+        ctx.save_for_backward(x_2d, weights)
+        ctx.layer_handle = layer_handle
+        ctx.seed = seed
+
+    def _backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None]:
+        x_2d, weights = ctx.saved_tensors
+        compute_input_grad = bool(ctx.needs_input_grad[0])
+        grad_x, grad_w = _quantum_layer_bwd(
+            grad_output, x_2d, weights, ctx.layer_handle, ctx.seed, compute_input_grad
+        )
+        return (grad_x if compute_input_grad else None), grad_w, None, None
+
+    torch.library.register_autograd(_quantum_layer_exec, _backward, setup_context=_setup_context)
+    _CUSTOM_OP_REGISTERED = True
+    return True
+
+
+_HAS_CUSTOM_OP: bool = _ensure_custom_op_registered()
+
 
 class _QuantumAutogradFunction(torch.autograd.Function):
-    """Bridges PyTorch autograd to BURG Q's Rust/Q#/Hardware batch forward & VJP engines."""
+    """Fallback autograd bridge when torch.library.custom_op is unavailable."""
 
     @staticmethod
     def forward(
@@ -29,71 +301,21 @@ class _QuantumAutogradFunction(torch.autograd.Function):
         orig_device = x_2d.device
         x_cpu = x_2d.detach().to(device="cpu", dtype=torch.float64).contiguous()
         w_cpu = weights.detach().to(device="cpu", dtype=torch.float64).contiguous()
-
-        batch_inputs = x_cpu.tolist()
-        weight_list = w_cpu.tolist()
         seed = layer_ref._next_seed()
         layer_ref._last_x_angles = x_cpu.detach().clone()
 
-        chunk_size = layer_ref.micro_batch_size or max(1, len(batch_inputs))
-        if layer_ref.mitigator is not None:
-            expectations: list[list[float]] = []
-            fwd_circs = 0
-            tot_shots = 0
-            depth = layer_ref.circuit.depth
-            two_q = layer_ref.circuit.two_qubit_gates
-            t_us = 0
-            import time as _time
-
-            t0 = _time.perf_counter()
-            for start in range(0, len(batch_inputs), chunk_size):
-                chunk = batch_inputs[start : start + chunk_size]
-                exps_c, circs_c, shots_c = layer_ref.mitigator.execute_forward(
-                    layer_ref.backend,
-                    layer_ref.circuit,
-                    chunk,
-                    weight_list,
-                    shots=layer_ref.shots,
-                    seed=seed + start,
-                )
-                expectations.extend(exps_c)
-                fwd_circs += circs_c
-                tot_shots += shots_c
-            t_us = int((_time.perf_counter() - t0) * 1_000_000)
-            layer_ref.execution_tracker.record_forward(
-                circuits=fwd_circs,
-                shots=tot_shots,
-                time_us=t_us,
-                depth=depth,
-                two_qubit_gates=two_q,
-            )
-        else:
-            expectations = []
-            for start in range(0, len(batch_inputs), chunk_size):
-                chunk = batch_inputs[start : start + chunk_size]
-                res = layer_ref.backend.execute_batch_forward(
-                    layer_ref.circuit,
-                    chunk,
-                    weight_list,
-                    shots=layer_ref.shots,
-                    seed=seed + start,
-                )
-                expectations.extend(res.expectations)
-                layer_ref.execution_tracker.record_forward(
-                    circuits=res.forward_circuits,
-                    shots=res.total_shots,
-                    time_us=res.execution_time_us,
-                    depth=res.circuit_depth,
-                    two_qubit_gates=res.two_qubit_gates,
-                )
+        out_cpu, fwd_circs, tot_shots, t_us, depth, two_q = _exec_forward_numpy_or_backend(
+            layer_ref, x_cpu, w_cpu, seed
+        )
+        layer_ref.execution_tracker.record_forward(
+            circuits=fwd_circs, shots=tot_shots, time_us=t_us, depth=depth, two_qubit_gates=two_q
+        )
         ctx.save_for_backward(x_cpu, w_cpu)
         ctx.layer_ref = layer_ref
         ctx.orig_dtype = orig_dtype
         ctx.orig_device = orig_device
         ctx.seed = seed
-
-        out = torch.tensor(expectations, dtype=orig_dtype, device=orig_device)
-        return out
+        return out_cpu.to(dtype=orig_dtype, device=orig_device)
 
     @staticmethod
     def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor | None, torch.Tensor | None, None]:
@@ -101,31 +323,12 @@ class _QuantumAutogradFunction(torch.autograd.Function):
         layer_ref: QuantumLayer = ctx.layer_ref
         compute_input_grad = bool(ctx.needs_input_grad[0])
         go_cpu = grad_output.detach().to(device="cpu", dtype=torch.float64).contiguous()
-
-        vjp = layer_ref.backend.execute_batch_vjp(
-            layer_ref.circuit,
-            x_cpu.tolist(),
-            w_cpu.tolist(),
-            go_cpu.tolist(),
-            method=layer_ref.gradient_method,
-            compute_input_grad=compute_input_grad,
-            shots=layer_ref.shots,
-            seed=ctx.seed,
-            epsilon=layer_ref.fd_epsilon,
-            perturbation=layer_ref.spsa_perturbation,
-            spsa_samples=layer_ref.spsa_samples,
+        grad_w_cpu, grad_x_cpu, bwd_circs, tot_shots, t_us = _exec_vjp_numpy_or_backend(
+            layer_ref, x_cpu, w_cpu, go_cpu, compute_input_grad, ctx.seed
         )
-        layer_ref.execution_tracker.record_backward(
-            circuits=vjp.backward_circuits,
-            shots=vjp.total_shots,
-            time_us=vjp.execution_time_us,
-        )
-
-        grad_w = torch.tensor(vjp.grad_weights, dtype=layer_ref.weights.dtype, device=ctx.orig_device)
-
-        grad_x: torch.Tensor | None = None
-        if compute_input_grad and vjp.grad_inputs is not None:
-            grad_x = torch.tensor(vjp.grad_inputs, dtype=ctx.orig_dtype, device=ctx.orig_device)
+        layer_ref.execution_tracker.record_backward(circuits=bwd_circs, shots=tot_shots, time_us=t_us)
+        grad_w = grad_w_cpu.to(dtype=layer_ref.weights.dtype, device=ctx.orig_device)
+        grad_x = grad_x_cpu.to(dtype=ctx.orig_dtype, device=ctx.orig_device) if (compute_input_grad and grad_x_cpu is not None) else None
         return grad_x, grad_w, None
 
 
@@ -180,6 +383,13 @@ class QuantumLayer(nn.Module):
         self._call_counter = 0
 
         self.backend: QuantumBackend = get_backend(backend)
+        self._explicit_shots_unset = shots is None
+        self._effective_backend: Any = self.backend
+        if self.mitigator is not None:
+            from burgq.mitigation import MitigatedBackendWrapper
+
+            self._effective_backend = MitigatedBackendWrapper(self.backend, self.mitigator)
+        self._layer_handle: int = _register_layer_handle(self)
         enc_name = encoding.name if isinstance(encoding, AngleEncoding) else str(encoding)
 
         # Build or validate CircuitSpec
@@ -201,6 +411,7 @@ class QuantumLayer(nn.Module):
 
         # Compile and validate compatibility before training begins
         has_noise = self.backend.capabilities.is_noisy_simulator
+        supports_torch_ag = bool(getattr(self.backend, "supports_torch_autograd", False))
         try:
             self.compiled_artifact: CompiledCircuitArtifact = compile_circuit(
                 spec,
@@ -208,6 +419,7 @@ class QuantumLayer(nn.Module):
                 shots=self.shots,
                 has_noise=has_noise,
                 backend_name=self.backend.name,
+                supports_torch_autograd=supports_torch_ag,
                 max_qubits=self.backend.capabilities.max_qubits,
                 optimize=optimize_circuit,
             )
@@ -218,6 +430,11 @@ class QuantumLayer(nn.Module):
         self.num_inputs: int = self.circuit.num_inputs
         self.num_weights: int = self.circuit.num_weights
         self.out_features: int = self.circuit.num_observables
+        # Pre-extract pure-Python circuit metadata so `torch.compile(fullgraph=True)` never touches PyO3
+        self._compiled_gates: tuple[dict[str, Any], ...] = tuple(self.circuit.gates_as_dicts())
+        self._compiled_obs: tuple[dict[str, Any], ...] = tuple(self.circuit.observables_as_dicts())
+        self._circuit_depth: int = int(self.circuit.depth)
+        self._circuit_2q: int = int(self.circuit.two_qubit_gates)
 
         # Initialize trainable circuit parameters reproducibly
         gen = torch.Generator()
@@ -340,7 +557,32 @@ class QuantumLayer(nn.Module):
         if self.input_freq is not None:
             x_angles = x_angles * self.input_freq.to(dtype=x_angles.dtype, device=x_angles.device)
 
-        y_flat = _QuantumAutogradFunction.apply(x_angles, self.weights, self)
+        if self.gradient_method == "backprop" and getattr(self.backend, "supports_torch_autograd", False):
+            # Native GPU / MPS / CPU differentiable execution — zero `.cpu()` / `.tolist()` copies,
+            # supports `create_graph=True` and `torch.compile(fullgraph=True)`!
+            y_flat = self.backend.forward_tensor(
+                self.circuit,
+                x_angles,
+                self.weights,
+                gates=self._compiled_gates,
+                obs_dicts=self._compiled_obs,
+                num_qubits=self.num_qubits,
+            )  # type: ignore[attr-defined]
+            if not torch.compiler.is_compiling():
+                if self.training:
+                    self._last_x_angles = x_angles.detach().to(device="cpu", dtype=torch.float64)
+                self.execution_tracker.record_forward(
+                    circuits=int(x_angles.shape[0]),
+                    shots=0,
+                    time_us=0,
+                    depth=self._circuit_depth,
+                    two_qubit_gates=self._circuit_2q,
+                )
+        elif _HAS_CUSTOM_OP and self.mitigator is None:
+            seed = (self._base_seed + 1009) if torch.compiler.is_compiling() else self._next_seed()
+            y_flat = torch.ops.burgq.quantum_layer_exec(x_angles, self.weights, self._layer_handle, seed)
+        else:
+            y_flat = _QuantumAutogradFunction.apply(x_angles, self.weights, self)
         if self.output_scale is not None and self.output_bias is not None:
             y_flat = y_flat * self.output_scale.to(dtype=y_flat.dtype, device=y_flat.device) + self.output_bias.to(
                 dtype=y_flat.dtype, device=y_flat.device

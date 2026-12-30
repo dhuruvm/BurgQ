@@ -14,14 +14,32 @@ from burgq.backends.base import (
     VJPResult,
 )
 from burgq.backends.hardware_twin import CalibratedHardwareTwinBackend
-from burgq.backends.ibm_hardware import IBMQuantumBackend, circuit_spec_to_qiskit
+from burgq.backends.ibm_hardware import (
+    IBMQuantumBackend,
+    circuit_spec_to_qiskit,
+    circuit_spec_to_qiskit_symbolic,
+)
+from burgq.backends.ledger import CostBudget, JobLedger
 from burgq.backends.qsharp_backend import QSharpBackend
 from burgq.backends.simulator import NoisySimulatorBackend, RustSimulatorBackend
+from burgq.backends.torch_backend import (
+    RustMPSBackend,
+    TorchMPSBackend,
+    TorchNoisyBackend,
+    TorchStatevectorBackend,
+    resolve_torch_device,
+)
 from burgq.errors import BackendError
 
 _REGISTRY: dict[str, Callable[..., QuantumBackend]] = {
     "rust_simulator": lambda **kw: RustSimulatorBackend(**kw),
     "simulator": lambda **kw: RustSimulatorBackend(**kw),
+    "torch_simulator": lambda **kw: TorchStatevectorBackend(**kw),
+    "gpu_simulator": lambda **kw: TorchStatevectorBackend(device=kw.pop("device", "cuda"), **kw),
+    "auto_device": lambda **kw: TorchStatevectorBackend(device=kw.pop("device", "auto"), **kw),
+    "torch_noisy_simulator": lambda **kw: TorchNoisyBackend(**kw),
+    "torch_mps": lambda **kw: TorchMPSBackend(**kw),
+    "mps_simulator": lambda **kw: RustMPSBackend(**kw),
     "noisy_simulator": lambda **kw: NoisySimulatorBackend(**kw),
     "noisy_superconducting": lambda **kw: NoisySimulatorBackend.superconducting_preset(**kw),
     "noisy_trapped_ion": lambda **kw: NoisySimulatorBackend.trapped_ion_preset(**kw),
@@ -64,16 +82,24 @@ __all__ = [
     "AzureQuantumBackend",
     "BackendCapabilities",
     "CalibratedHardwareTwinBackend",
+    "CostBudget",
     "ExecutionResult",
     "HardwareAuthStatus",
     "IBMQuantumBackend",
+    "JobLedger",
     "NoisySimulatorBackend",
     "QSharpBackend",
     "QuantumBackend",
+    "RustMPSBackend",
     "RustSimulatorBackend",
+    "TorchMPSBackend",
+    "TorchNoisyBackend",
+    "TorchStatevectorBackend",
     "VJPResult",
     "circuit_spec_to_qiskit",
+    "circuit_spec_to_qiskit_symbolic",
     "get_backend",
     "list_backends",
     "register_backend",
+    "resolve_torch_device",
 ]

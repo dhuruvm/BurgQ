@@ -88,12 +88,21 @@ def _state_dump_to_vector(dump: Any, num_qubits: int) -> np.ndarray:
     if hasattr(dump, "as_dense_state"):
         raw = dump.as_dense_state()
         arr = np.asarray(raw, dtype=np.complex128)
-        for be_idx in range(min(dim, len(arr))):
-            le_idx = 0
+        n = min(dim, len(arr))
+        if n == dim and num_qubits > 0:
+            # Vectorized O(2^n) bit-reversal permutation (big-endian Q# -> little-endian BURG Q)
+            be_idx = np.arange(dim, dtype=np.int64)
+            le_idx = np.zeros(dim, dtype=np.int64)
             for q in range(num_qubits):
-                if (be_idx >> (num_qubits - 1 - q)) & 1:
-                    le_idx |= 1 << q
-            vec[le_idx] = arr[be_idx]
+                le_idx |= ((be_idx >> (num_qubits - 1 - q)) & 1) << q
+            vec[le_idx] = arr
+            return vec
+        for be_i in range(n):
+            le_i = 0
+            for q in range(num_qubits):
+                if (be_i >> (num_qubits - 1 - q)) & 1:
+                    le_i |= 1 << q
+            vec[le_i] = arr[be_i]
         return vec
     items = dump.items() if hasattr(dump, "items") else (dump.state_dict.items() if hasattr(dump, "state_dict") else None)
     if items is not None:
@@ -330,11 +339,18 @@ class QSharpBackend(QuantumBackend):
         try:
             with _QSHARP_LOCK:
                 global _QSHARP_INITIALIZED_ROOT
+                prev_root = _QSHARP_INITIALIZED_ROOT
                 qsharp.init(target_profile=profile)
                 _QSHARP_INITIALIZED_ROOT = None
                 _QSHARP_LIVE_REGISTERS.clear()
                 qsharp.eval(qsharp_source)
                 qir_obj = qsharp.compile("BurgQEntry()")
-                return str(qir_obj)
+                qir_str = str(qir_obj)
+                if prev_root is not None:
+                    try:
+                        _ensure_qsharp_initialized(qsharp, "unrestricted")
+                    except Exception:
+                        pass
+                return qir_str
         except Exception as exc:
             raise CompilerError(f"QIR compilation failed for profile '{target_profile}': {exc}") from exc

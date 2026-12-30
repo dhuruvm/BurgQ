@@ -12,7 +12,8 @@ Welcome to the official documentation for **BURG Q v0.2.0** — a modular, repro
 | [Backends & Hardware Adapters](backends.md) | `rust_simulator`, `noisy_*`, `hardware_twin`, `qsharp`, `ibm_quantum`, `azure_quantum`, and honest credential limits |
 | [Training Guide & Release Criteria](training.md) | Memory-bounded training, long-context streaming memory, `QuantumLoRA`, QNG vs Adam, and Release Criteria (`RC-1`–`RC-7`) |
 | [API Reference](api_reference.md) | Public Python modules, classes, and constructor signatures |
-| [CLI Reference](cli.md) | Complete reference for all 10 `burgq` CLI commands and flags |
+| [CLI Reference](cli.md) | Complete reference for all 14 `burgq` CLI commands, interactive Studio REPL, themes, and flags |
+| [v1.0 Production Build & Forensic Spec](BURG_Q_v1_Production_Build_Spec.md) | Complete forensic audit of `v0.2.0` (18 verified findings) and `v1.0.0 LTS` production build blueprint (`M1`–`M6`, `RG-1`–`RG-12`) |
 
 ## Examples & Empirical Evidence
 

@@ -181,8 +181,53 @@ def to_dataloader(
     return DataLoader(ds, batch_size=batch_size, shuffle=shuffle, generator=gen)
 
 
+def make_associative_recall_dataset(
+    n_samples: int = 320,
+    seq_len: int = 512,
+    vocab_size: int = 32,
+    num_pairs: int = 4,
+    test_size: float = 0.25,
+    seed: int = 42,
+) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
+    """True multi-key associative recall dataset across long contexts (default T=512).
+
+    Each sample stores `num_pairs` distinct `(key, value)` bindings at early positions,
+    followed by random distractor tokens and a final query key token at `seq_len - 1`.
+    The label is the `value` associated with the queried `key`, which CANNOT be solved
+    by a scalar salience average or a local window.
+    """
+    min_len = num_pairs * 2 + 2
+    if seq_len < min_len:
+        raise ValueError(f"seq_len ({seq_len}) must be >= {min_len}")
+    if vocab_size < num_pairs * 2 + 4:
+        raise ValueError(f"vocab_size ({vocab_size}) too small for {num_pairs} distinct key/value pairs")
+
+    rng = np.random.default_rng(seed)
+    n_keys = vocab_size // 2
+    n_vals = 4  # balanced 4-class value targets (clearly above 0.25 random chance)
+    val_offset = n_keys
+    distractor_lo = n_keys + n_vals
+    distractor_hi = max(distractor_lo + 1, vocab_size)
+
+    X = rng.integers(distractor_lo, distractor_hi, size=(n_samples, seq_len), dtype=np.int64)
+    y = np.zeros(n_samples, dtype=np.int64)
+    for i in range(n_samples):
+        keys = rng.choice(n_keys, size=num_pairs, replace=False)
+        vals = rng.integers(0, n_vals, size=num_pairs)
+        for p in range(num_pairs):
+            X[i, p * 2] = int(keys[p])
+            X[i, p * 2 + 1] = int(val_offset + vals[p])
+        q_idx = int(rng.integers(0, num_pairs))
+        X[i, -1] = int(keys[q_idx])
+        y[i] = int(vals[q_idx])
+
+    X_train, X_test, y_train, y_test = _stratified_split(X, y, test_size=test_size, seed=seed)
+    return (X_train, y_train), (X_test, y_test)
+
+
 __all__ = [
     "load_iris_dataset",
+    "make_associative_recall_dataset",
     "make_long_context_recall_dataset",
     "make_parity_dataset",
     "make_quantum_moons",

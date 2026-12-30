@@ -12,13 +12,14 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
+from burgq.backends.torch_backend import resolve_torch_device
 from burgq.config import ExperimentConfig, seed_everything
 from burgq.data import to_dataloader
 from burgq.layers.quantum import QuantumLayer
 from burgq.logging_utils import TelemetryWriter, get_logger
 from burgq.memory import memory_budget
 from burgq.optim import HybridOptimizer, QuantumNaturalGradientOptimizer
-from burgq.training.checkpoints import save_checkpoint
+from burgq.training.checkpoints import load_checkpoint, save_checkpoint
 from burgq.training.metrics import classification_metrics
 
 
@@ -59,7 +60,7 @@ class Trainer:
         loss: str | nn.Module = "auto",
         weight_decay: float = 0.0,
         gradient_clip: float | None = 1.0,
-        device: str | torch.device = "cpu",
+        device: str | torch.device = "auto",
         seed: int = 42,
         log_interval: int = 1,
         grad_accum_steps: int = 1,
@@ -69,14 +70,14 @@ class Trainer:
         telemetry_path: str | Path | None = None,
         verbose: bool = True,
     ) -> None:
-        self.model = model.to(device)
+        self.device = resolve_torch_device(device)
+        self.model = model.to(self.device)
         self.optimizer_spec = optimizer
         self.learning_rate = float(learning_rate)
         self.quantum_learning_rate = quantum_learning_rate
         self.loss_spec = loss
         self.weight_decay = float(weight_decay)
         self.gradient_clip = gradient_clip
-        self.device = torch.device(device)
         self.seed = int(seed)
         self.log_interval = int(log_interval)
         self.grad_accum_steps = max(1, int(grad_accum_steps))
@@ -91,6 +92,7 @@ class Trainer:
         self.loss_fn: nn.Module | None = None
         self.history: list[EpochMetrics] = []
         self._is_classification: bool = True
+        self.scaler: torch.amp.GradScaler | None = None
 
     def _quantum_layers(self) -> list[QuantumLayer]:
         return [m for m in self.model.modules() if isinstance(m, QuantumLayer)]
@@ -176,8 +178,10 @@ class Trainer:
         batch_size: int = 32,
         checkpoint_dir: str | Path | None = None,
         early_stopping_patience: int | None = None,
+        restore_best_weights: bool = True,
+        resume_from: str | Path | None = None,
     ) -> list[EpochMetrics]:
-        """Train the model deterministically while logging classical & quantum metrics."""
+        """Train the model deterministically on CUDA, Apple MPS, or CPU with full telemetry."""
         seed_everything(self.seed)
         for i, ql in enumerate(self._quantum_layers()):
             ql.reset_seed(self.seed + i * 10007)
@@ -191,10 +195,22 @@ class Trainer:
         self._ensure_initialized(train_loader)
         assert self.optimizer is not None and self.loss_fn is not None
 
+        is_rank0 = (
+            not torch.distributed.is_available()
+            or not torch.distributed.is_initialized()
+            or torch.distributed.get_rank() == 0
+        )
+
+        start_epoch = 1
+        if resume_from is not None:
+            ck = load_checkpoint(resume_from, self.model, optimizer=self.optimizer, map_location=self.device)
+            start_epoch = int(ck.get("metadata", {}).get("epoch", 0)) + 1
+
         best_val_loss = float("inf")
+        best_state: dict[str, torch.Tensor] | None = None
         patience_counter = 0
         ckpt_dir = Path(checkpoint_dir) if checkpoint_dir is not None else None
-        if ckpt_dir is not None:
+        if ckpt_dir is not None and is_rank0:
             ckpt_dir.mkdir(parents=True, exist_ok=True)
 
         cfg = ExperimentConfig(
@@ -224,6 +240,9 @@ class Trainer:
                 amp_torch_dtype = torch.float16
             else:
                 raise ValueError(f"Unsupported amp_dtype '{self.amp_dtype}'. Expected: None, bf16, fp16.")
+        use_grad_scaler = amp_torch_dtype == torch.float16 and self.device.type == "cuda"
+        if use_grad_scaler and self.scaler is None:
+            self.scaler = torch.amp.GradScaler("cuda")
 
         budget_ctx = (
             memory_budget(self.memory_budget_mb)
@@ -231,7 +250,7 @@ class Trainer:
             else torch.enable_grad()
         )
         with budget_ctx:
-            for epoch in range(1, epochs + 1):
+            for epoch in range(start_epoch, epochs + 1):
                 t0 = time.perf_counter()
                 q_before = self._snapshot_quantum()
                 self.model.train()
@@ -257,11 +276,19 @@ class Trainer:
                         logits = self.model(bx)
                         loss = self.loss_fn(logits, by)
                     scaled_loss = loss / self.grad_accum_steps
-                    scaled_loss.backward()
+                    if self.scaler is not None:
+                        self.scaler.scale(scaled_loss).backward()
+                    else:
+                        scaled_loss.backward()
 
                     should_step = ((b_idx + 1) % self.grad_accum_steps == 0) or (b_idx + 1 == num_batches)
                     if should_step:
-                        stats = self.optimizer.step()
+                        if self.scaler is not None:
+                            self.scaler.unscale_(self.optimizer.inner)
+                            stats = self.optimizer.step()
+                            self.scaler.update()
+                        else:
+                            stats = self.optimizer.step()
                         self.optimizer.zero_grad()
                         c_norms.append(stats["classical_grad_norm"])
                         q_norms.append(stats["quantum_grad_norm"])
@@ -331,7 +358,7 @@ class Trainer:
                         wall_s,
                     )
 
-                if ckpt_dir is not None:
+                if ckpt_dir is not None and is_rank0:
                     save_checkpoint(
                         ckpt_dir / "last.bqckpt",
                         self.model,
@@ -344,7 +371,9 @@ class Trainer:
                     if val_loss < best_val_loss - 1e-6:
                         best_val_loss = val_loss
                         patience_counter = 0
-                        if ckpt_dir is not None:
+                        if restore_best_weights:
+                            best_state = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
+                        if ckpt_dir is not None and is_rank0:
                             save_checkpoint(
                                 ckpt_dir / "best.bqckpt",
                                 self.model,
@@ -357,6 +386,9 @@ class Trainer:
                         patience_counter += 1
                         if early_stopping_patience is not None and patience_counter >= early_stopping_patience:
                             break
+
+            if restore_best_weights and best_state is not None:
+                self.model.load_state_dict({k: v.to(device=self.device) for k, v in best_state.items()})
 
         return self.history
 

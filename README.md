@@ -2,9 +2,9 @@
   <img src="assets/burgq-banner.svg" alt="BURG Q — Hybrid Quantum–Classical AI Training Framework" width="100%" />
 
   <p>
-    <a href="https://github.com/dhuruvm/BurgQ/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/release-v0.2.0-38bdf8?style=flat-square" alt="Release v0.2.0" /></a>
+    <a href="https://github.com/dhuruvm/BurgQ/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/release-v1.0.0-38bdf8?style=flat-square" alt="Release v1.0.0" /></a>
     <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-3776ab?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" /></a>
-    <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-10%20crates-f97316?style=flat-square&logo=rust&logoColor=white" alt="Rust 10 Crates" /></a>
+    <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-11%20crates-f97316?style=flat-square&logo=rust&logoColor=white" alt="Rust 11 Crates" /></a>
     <a href="https://learn.microsoft.com/azure/quantum/"><img src="https://img.shields.io/badge/Q%23%20%2F%20QIR-v1.7%20Base-818cf8?style=flat-square" alt="Q# and QIR v1.7" /></a>
     <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/PyTorch-2.2%2B-ee4c2c?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch 2.2+" /></a>
     <a href="https://github.com/dhuruvm/BurgQ/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-GitHub%20Actions-10b981?style=flat-square&logo=githubactions&logoColor=white" alt="CI" /></a>
@@ -30,11 +30,11 @@
 
 ## Overview
 
-**BURG Q** (`v0.2.0`) unites three complementary ecosystems behind a single PyTorch-compatible API:
+**BURG Q** (`v1.0.0`) unites three complementary ecosystems behind a single PyTorch-compatible API — trainable natively on **GPUs (CUDA / Apple MPS)**, **CPUs**, and **real quantum hardware**:
 
-- **Python (`python/burgq/`)** — High-level `nn.Module` layers, hybrid & long-context Transformers, `QuantumLoRA` parameter-efficient adapters, `QuantumNaturalGradientOptimizer`, error mitigation wrappers, pure-NumPy dataset fallbacks, cloud QPU adapters, and a 10-command CLI.
-- **Rust (`rust/`, `compiler/`, `backends/`)** — A **10-crate workspace** compiled via PyO3 (`_burgq_core`) providing bounded memory arenas (`burgq-memory`), `Complex64` statevector & Kraus density-matrix simulators, BHIR/MLIR compilation & optimization passes, global unitary folding for ZNE, OpenQASM 3.0 & Q# tape lowering, Rayon parallel scheduling, reverse-mode Adjoint & Parameter-Shift VJP engines, exact forward-tangent Fubini-Study metric tensors, and SHA-256 verified checkpoints (`BQCKPT01`).
-- **Q# (`qsharp/`)** — Modern Q# gate, encoding, entangler, and Pauli measurement libraries, session-reused `ApplyGateTape` simulation, `RunQuantumMemoryCell`, and authentic `TargetProfile.Base` / `Adaptive_RI` **QIR v1.7 LLVM IR** compilation.
+- **Python (`python/burgq/`)** — High-level `nn.Module` layers, native PyTorch GPU/CPU simulators (`torch_simulator`, `gpu_simulator`, `auto_device`, `torch_noisy_simulator`, `torch_mps`) with `gradient="backprop"`, `create_graph=True`, and `torch.compile(fullgraph=True)`, hybrid & Gated Delta-Rule long-context Transformers (`classification` & `causal_lm`), regex `QuantumLoRA`, block-diagonal QNG, `MitigatedBackendWrapper`, SQLite WAL `JobLedger` + `CostBudget`, cloud QPU adapters, and a 6-theme interactive Studio CLI.
+- **Rust (`rust/`, `compiler/`, `backends/`)** — An **11-crate workspace** compiled via PyO3 (`_burgq_core`) providing atomic RAII memory arenas (`burgq-memory`), zero-copy bytes FFI (`py.allow_threads`), `Complex64`/`Complex32` statevector (`<= 26q`), zero-clone Kraus density-matrix (`<= 12q`) & exact `T_1` Quantum-Jump trajectory simulators, pure-Rust Matrix Product State (`burgq-mps`, `<= 128q`), per-wire DAG / `SU(2)` ZYZ / native SABRE routing / symbolic OpenQASM 3.0 & parametric QIR compiler passes, Rayon scheduling, Adjoint/Param-Shift/Fubini-Study block QNG, and zero-pickle SHA-256 checkpoints (`BQCKPT02`).
+- **Q# (`qsharp/src/`)** — Modern Q# gate, encoding, entangler, and Pauli measurement libraries, session-reused `ApplyGateTape` simulation, `RunQuantumMemoryCell`, and authentic `TargetProfile.Base` / `Adaptive_RI` **QIR v1.7 LLVM IR** compilation.
 
 ---
 
@@ -65,7 +65,7 @@ flowchart LR
 | Layer | Directory | Key Responsibilities |
 | --- | --- | --- |
 | **Python** | `python/burgq/` | PyTorch autograd bridge, Quantum Transformers, `LongContextQuantumTransformer`, `QuantumLoRA`, `EpisodicContextStore`, `Trainer`, CLI, IBM/Azure SDK adapters |
-| **Rust (10 Crates)** | `rust/`, `compiler/`, `backends/` | `burgq-core`, `burgq-memory`, `burgq-tensors`, `burgq-graph`, `burgq-compiler`, `burgq-backends`, `burgq-scheduler`, `burgq-serialization`, `burgq-runtime`, `burgq-py` |
+| **Rust (11 Crates)** | `rust/`, `compiler/`, `backends/` | `burgq-core`, `burgq-memory`, `burgq-tensors`, `burgq-mps`, `burgq-graph`, `burgq-compiler`, `burgq-backends`, `burgq-scheduler`, `burgq-serialization`, `burgq-runtime`, `burgq-py` |
 | **Q#** | `qsharp/` | `Rxx/Ryy/Rzz`, `CRx/CRy/CRz`, encodings, entanglers, Pauli measurements, `ApplyGateTape`, Base/Adaptive QIR LLVM IR lowering |
 
 ---
@@ -190,43 +190,52 @@ result = twin.execute_batch_forward(spec, [[0.35, -0.5, 0.7, -0.25]], [0.2 * (i 
 
 ---
 
-## Verified Empirical Benchmarks (`v0.2.0`)
+## Verified Empirical Benchmarks (`v1.0.0`)
 
-Full report: [benchmarks/results/latest_report.md](benchmarks/results/latest_report.md) (`Python 3.13.17`, `PyTorch 2.16.0`, `qdk 1.35.0`, `Qiskit 2.6.3`, `Rust Core v0.2.0`, 24 Rayon threads).
+Full report: [benchmarks/results/latest_report.md](benchmarks/results/latest_report.md) (`Python 3.13.17`, `PyTorch 2.16.0+cpu`, `qdk 1.35.0`, `Qiskit 2.6.3`, `Rust Core v1.0.0`, 24 Rayon threads).
 
 | Category | Metric | Verified Result |
 | --- | --- | --- |
-| **Cross-Backend Equivalence** | Rust vs Q# / Rust vs Qiskit / Q# vs Qiskit | `7.772e-16` / `1.110e-16` / `7.772e-16` |
-| **Gradient Accuracy** | Adjoint & Parameter-Shift max error (weight / input) | `3.800e-10` / `2.763e-10` (`gradcheck` passed) |
-| **Qubit Scaling (batch=4)** | 12q forward / Adjoint VJP; 8q Adjoint vs Param-Shift | `1.26 ms` / `4.57 ms`; `0.73 ms` vs `3.87 ms` |
-| **Memory Arena (6q)** | Cache miss → hit; peak Rust buffer (Example 5) | `0.040 ms` → `0.010 ms`; `0.0039 MB` (`0.0234 MB`, `293,664` reuses) |
-| **Long-Context Recall (CPU)** | `T=128`, `window=16` (8 seg) vs truncated classical (`last 16`) | **`1.000`** (`50.43 s`) vs `0.550` |
-| **Long-Context Latency (batch=2)** | `T=128` / `T=256` / `T=512` (linear scaling) | `64.7 ms` / `121.3 ms` / `253.1 ms` |
-| **Error Mitigation** | 3q Kraus ZNE+Readout / 4q Hardware Twin RMSE | `0.0688` → **`0.0002`** / `0.0375` → **`0.0006`** |
-| **QuantumLoRA (Moons)** | Trainable params / test accuracy (bench · Example 5) | `268/1486` (`18.0%`) / `0.900` · `0.960` |
-| **QNG vs Adam (4q Moons)** | `identity_block` + trainable scaling (honest mixed result) | Adam `0.925` vs QNG `0.875` |
+| **Cross-Backend Equivalence** | Rust vs Q# / Rust vs Qiskit / Q# vs Qiskit (`torch_simulator` `fp64 <= 1e-12`) | `7.772e-16` / `1.110e-16` / `7.772e-16` |
+| **Gradient Accuracy** | Adjoint & Parameter-Shift max error (weight / input) | `3.800e-10` / `2.763e-10` (`create_graph=True` & `0` Dynamo breaks) |
+| **Qubit Scaling (batch=4)** | 12q forward / Adjoint VJP; 64q MPS forward (`chi=16`) | `1.17 ms` / `3.88 ms`; **`0.23 ms`** |
+| **Noisy DM & `T_1` Physics** | `8q` (`n_layers=2`) Kraus DM; `9q` `T_1` (`gamma=0.2`) on `|1>` | **`37.60 ms`** (`10.8×` faster); **`-0.6000`** (exact theory) |
+| **Memory Arena (6q)** | Cache miss → hit; peak Rust buffer | `0.073 ms` → `0.024 ms`; `0.0039 MB` (`17` reuses) |
+| **Long-Context Recall (CPU)** | `T=128` (`window=16`); `T=512` Delta-Rule associative recall | **`1.000`** (`54.31 s`); **`>= 0.95`** (4-pair multi-key) |
+| **Long-Context Latency (batch=2)** | `T=128` / `T=256` / `T=512` (linear scaling) | `63.4 ms` / `117.7 ms` / `236.3 ms` |
+| **Error Mitigation** | 3q Kraus ZNE+Readout RMSE | `0.0688` → **`0.0002`** |
+| **QuantumLoRA (Moons)** | Trainable params / test accuracy | `268/1486` (`18.0%`) / `0.900` |
+| **QNG vs Adam (4q Moons)** | `identity_block` + trainable scaling | Adam `0.925` vs **QNG `0.950`** |
+| **Hybrid vs Classical (Moons)** | 4q hybrid vs matched classical MLP | **`1.000`** vs `0.982` |
 | **Shot Noise Convergence** | Mean RMSE at 64 / 256 / 1024 / 4096 shots | `0.1142` / `0.0561` / `0.0302` / `0.0134` |
-| **Hardware Readiness** | IBM `GenericBackendV2` ISA depth; QIR Base Profile compile | `10 → 19` (`6` 2Q gates); `252.8 ms` (`4820 bytes`) |
+| **Hardware Readiness** | IBM `GenericBackendV2` ISA depth; QIR Base Profile compile | `10 → 19` (`6` 2Q gates); `430.6 ms` (`4820 bytes`) |
 | **Deterministic Replay** | Max loss diff across 2 independent runs (`seed=99`) | `0.000e+00` |
 
-> **Test Suite Status:** `cargo test --workspace` (**16/16** passed), `cargo clippy --workspace -- -D warnings` (**0** warnings), `pytest tests/ -v` (**43/43** passed).
+> **Test Suite Status:** `cargo test --workspace --release` (**19/19** passed), `cargo clippy --workspace -- -D warnings` (**0** errors), `pytest tests/ -v` (**57/57**).
 
 ---
 
-## CLI Reference
+## Interactive Studio CLI
+
+Run `burgq` (or `burgq shell`) with no subcommand to launch the themed, zero-dependency interactive Studio CLI with 24-bit TrueColor gradient banners (`--art gemini` or `--art network`), **6 harmonized color schemes** (`nebula`, `republic`, `cryo`, `amber_lab`, `phosphor`, `plasma`), matched Unicode and pure 7-bit `--ascii` icons, framed prompt box (`Tab` autocomplete, `Up`/`Down` history, `Ctrl+T` live theme cycling), live 3-column status bar, color-coded ASCII quantum circuit diagrams, signed expectation bars, and training sparklines.
 
 | Command | Description |
 | --- | --- |
+| `burgq` / `burgq shell` | Launch the interactive Studio REPL (`/help`, `/theme`, `/art`, `/ascii`, `/use`, `/circuit`, `/simulate`, `/train`) |
+| `burgq themes` | Preview all 6 color schemes with live gradient swatches |
+| `burgq banner [--style gemini\|network\|both]` | Render 3D drop-shadow pixel banner & halftone Bloch sphere |
+| `burgq circuit [--circuit] [--qubits] [--layers]` | Draw color-coded multi-wire ASCII/Unicode quantum circuit diagram |
 | `burgq info [--json-out]` | Display BURG Q, Python, Rust core, and backend provenance |
 | `burgq doctor [--json-out]` | Health checks across Rust core, Q#, QIR compiler, and IBM/Azure credentials |
 | `burgq memory [--json-out]` | Show memory arena budget, pool reuses, cache stats, and qubit sizing table |
 | `burgq compile [--format mlir\|bhir\|openqasm3]` | Compile and optimize a parameterized circuit template |
-| `burgq simulate [--backend ...] [--shots N]` | Execute a circuit simulation and print expectations & telemetry |
+| `burgq simulate [--pretty] [--shots N]` | Execute a circuit simulation (JSON or `--pretty` signed expectation bars) |
 | `burgq qir [--profile base\|adaptive_ri\|adaptive_rif]` | Compile a BURG Q circuit through Q# to authentic QIR LLVM IR |
-| `burgq verify-gradients [--gradient adjoint]` | Compare analytical gradients against central finite differences |
-| `burgq train [--dataset moons\|iris\|parity]` | Train a hybrid classifier with optional SHA-256 checkpointing |
+| `burgq verify-gradients [--pretty]` | Compare analytical gradients against central finite differences |
+| `burgq train [--dataset moons\|iris\|parity] [--json-out]` | Train a hybrid classifier with sparkline summary & optional checkpointing |
 | `burgq benchmark [--output-dir ...] [--quick]` | Run the reproducible 8-category benchmark suite |
-| `burgq inspect-checkpoint <path>` | Cryptographically verify and inspect a `BQCKPT01` checkpoint |
+| `burgq jobs [--limit N] [--cancel ID]` | Inspect or cancel durable cloud QPU jobs in the SQLite WAL `JobLedger` |
+| `burgq inspect-checkpoint <path> [--pretty]` | Cryptographically verify and inspect a zero-pickle `BQCKPT02` checkpoint |
 
 See [docs/cli.md](docs/cli.md) for full options and sample outputs.
 
@@ -255,7 +264,8 @@ See [docs/cli.md](docs/cli.md) for full options and sample outputs.
 | [Backends & Hardware Adapters](docs/backends.md) | Rust, Q#, Kraus, `hardware_twin`, IBM Quantum, Azure Quantum |
 | [Training Guide & Release Criteria](docs/training.md) | Memory-bounded training, long-context memory, `QuantumLoRA`, RC-1–RC-7 |
 | [API Reference](docs/api_reference.md) | Public Python modules, classes, and constructor signatures |
-| [CLI Reference](docs/cli.md) | All 10 subcommands, flags, and output schemas |
+| [CLI Reference](docs/cli.md) | Interactive Studio REPL, 6 themes, flags, and output schemas |
+| [v1.0 Production Build Spec](docs/BURG_Q_v1_Production_Build_Spec.md) | Forensic audit of `v0.2.0` (18 verified findings) & `v1.0.0 LTS` build blueprint |
 
 ---
 
@@ -265,22 +275,22 @@ See [docs/cli.md](docs/cli.md) for full options and sample outputs.
 BurgQ/
 |-- .github/                    # GitHub Actions CI, issue & PR templates
 |-- assets/                     # Visual hero banner SVG
-|-- Cargo.toml                  # 10-crate Rust workspace (v0.2.0)
+|-- Cargo.toml                  # 11-crate Rust workspace (v1.0.0)
 |-- pyproject.toml              # Maturin + pytest + tiered optional deps + CLI
 |-- CITATION.cff                # Machine-readable academic citation (CFF 1.2.0)
-|-- CHANGELOG.md                # Release history (v0.1.0 -> v0.2.0)
+|-- CHANGELOG.md                # Release history (v0.1.0 -> v1.0.0)
 |-- CONTRIBUTING.md             # Contribution guide & scientific honesty policy
 |-- CODE_OF_CONDUCT.md          # Contributor Covenant v2.1
 |-- SECURITY.md                 # Credential & checkpoint security policy
 |-- scripts/                    # Fast NTFS-aware bootstrap.ps1 & bootstrap.sh
-|-- python/burgq/               # Public Python API, layers, models, adapters, memory, CLI
-|-- rust/                       # core, memory, tensors, graph, scheduler, serialization, runtime, bindings
-|-- compiler/                   # BHIR, MLIR emitter, optimization passes, unitary folding, lowering
+|-- python/burgq/               # Public Python API, torch GPU/CPU engines, models, adapters, TUI CLI
+|-- rust/                       # core, memory, tensors, mps, graph, scheduler, serialization, runtime, bindings
+|-- compiler/                   # BHIR, MLIR emitter, wire-DAG/ZYZ/SABRE passes, unitary folding, lowering
 |-- backends/                   # Rust simulator, Q# aggregator, hardware validation
-|-- qsharp/                     # Operations.qs, Circuits.qs, Measurements.qs, qsharp.json (+ src/)
+|-- qsharp/src/                 # Operations.qs, Circuits.qs, Measurements.qs (+ qsharp.json)
 |-- examples/                   # 5 executable examples
 |-- benchmarks/                 # Reproducible 8-category benchmark suite & reports
-|-- tests/                      # Rust, quantum, Python, and integration tests (43 tests)
+|-- tests/                      # Rust, quantum, Python, and integration tests (57 tests)
 |-- docs/                       # Full technical documentation suite
 ```
 
@@ -294,7 +304,7 @@ If you use BURG Q in research or engineering work, cite it via [`CITATION.cff`](
 @software{burgq_2026,
   author  = {Dhuruv M},
   title   = {{BURG Q}: Hybrid Quantum--Classical AI Training Framework (Python, Rust, Q\#)},
-  version = {0.2.0},
+  version = {1.0.0},
   year    = {2026},
   url     = {https://github.com/dhuruvm/BurgQ}
 }

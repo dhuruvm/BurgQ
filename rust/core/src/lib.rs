@@ -4,14 +4,16 @@ use std::f64::consts::PI;
 use thiserror::Error;
 
 /// Maximum qubit count supported by the in-memory dense statevector simulator.
-pub const MAX_SIMULATOR_QUBITS: usize = 24;
+pub const MAX_SIMULATOR_QUBITS: usize = 26;
 /// Maximum qubit count supported by exact density-matrix noisy simulation.
-pub const MAX_DENSITY_MATRIX_QUBITS: usize = 8;
+pub const MAX_DENSITY_MATRIX_QUBITS: usize = 12;
+/// Maximum qubit count supported by the Matrix Product State (MPS) simulator.
+pub const MAX_MPS_QUBITS: usize = 128;
 
 /// Unified error type for BURG Q Rust core subsystems.
 #[derive(Debug, Error, Clone, PartialEq)]
 pub enum BurgQCoreError {
-    #[error("Invalid qubit count {0}; expected 1..={max}", max = MAX_SIMULATOR_QUBITS)]
+    #[error("Invalid qubit count {0}; expected 1..={max}", max = MAX_MPS_QUBITS)]
     InvalidQubitCount(usize),
 
     #[error("Qubit index {index} out of bounds for circuit with {num_qubits} qubits")]
@@ -40,6 +42,13 @@ pub enum BurgQCoreError {
 
     #[error("Non-finite floating point value encountered in {context}")]
     NonFiniteValue { context: String },
+
+    #[error("Memory budget exceeded: requested {requested} bytes (active={active}, limit={limit})")]
+    BudgetExceeded {
+        requested: usize,
+        active: usize,
+        limit: usize,
+    },
 
     #[error("Incompatible execution configuration: {0}")]
     IncompatibleConfiguration(String),
@@ -132,6 +141,18 @@ impl ParamExpr {
         if !val.is_finite() {
             return Err(BurgQCoreError::NonFiniteValue {
                 context: "gate parameter evaluation".into(),
+            });
+        }
+        Ok(val)
+    }
+
+    #[inline]
+    pub fn eval_shifted(&self, inputs: &[f64], weights: &[f64], delta: f64) -> Result<f64, BurgQCoreError> {
+        let base = self.eval(inputs, weights)?;
+        let val = base + delta;
+        if !val.is_finite() {
+            return Err(BurgQCoreError::NonFiniteValue {
+                context: "shifted gate parameter evaluation".into(),
             });
         }
         Ok(val)
@@ -688,7 +709,7 @@ pub type QwcGroup = (Vec<Pauli>, Vec<(usize, usize)>);
 
 impl CircuitSpec {
     pub fn validate(&self) -> Result<(), BurgQCoreError> {
-        if self.num_qubits == 0 || self.num_qubits > MAX_SIMULATOR_QUBITS {
+        if self.num_qubits == 0 || self.num_qubits > MAX_MPS_QUBITS {
             return Err(BurgQCoreError::InvalidQubitCount(self.num_qubits));
         }
         for gate in &self.gates {

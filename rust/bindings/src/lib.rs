@@ -2,22 +2,28 @@ use burgq_backends::{aggregate_pauli_bitstrings, validate_coupling_map};
 use burgq_compiler::frontend::parse_observable;
 use burgq_compiler::{
     build_circuit_template, emit_mlir, fold_circuit_unitary, lower_to_openqasm3,
-    lower_to_qsharp_qir_source, lower_to_qsharp_tape, optimize_circuit, validate_compatibility,
+    lower_to_openqasm3_symbolic, lower_to_parametric_qir, lower_to_qsharp_qir_source,
+    lower_to_qsharp_tape, optimize_circuit, route_circuit_sabre, validate_compatibility,
     BarrenPlateauRisk, BhirModule,
 };
 use burgq_core::{
     BurgQCoreError, CircuitSpec, ExecutionMetadata, GateKind, GateOp, GradientMethod, NoiseConfig,
-    Observable, ParamExpr, Pauli, PauliTerm, MAX_DENSITY_MATRIX_QUBITS, MAX_SIMULATOR_QUBITS,
+    Observable, ParamExpr, Pauli, PauliTerm, MAX_DENSITY_MATRIX_QUBITS, MAX_MPS_QUBITS,
+    MAX_SIMULATOR_QUBITS,
 };
 use burgq_graph::{HybridGraph, NodeKind};
 use burgq_memory::{
     clear_expectation_cache, clear_thread_arena, memory_stats, reset_stats, set_memory_budget_bytes,
 };
+use burgq_mps::{execute_mps_batch_forward, execute_mps_batch_vjp};
 use burgq_runtime::{
-    compute_fubini_study_metric, compute_jacobian, execute_batch_forward, execute_batch_vjp,
+    compute_fubini_study_block_metric, compute_fubini_study_metric, compute_jacobian,
+    execute_batch_forward, execute_batch_vjp,
 };
 use burgq_scheduler::worker_count;
-use burgq_serialization::{load_checkpoint, save_checkpoint};
+use burgq_serialization::{
+    inspect_checkpoint_v2, load_checkpoint, load_checkpoint_v2, save_checkpoint, save_checkpoint_v2,
+};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
@@ -489,6 +495,28 @@ impl PyCircuitSpec {
             .map_err(to_py_err)
     }
 
+    #[pyo3(signature = (measure_basis=None))]
+    fn to_openqasm3_symbolic(&self, measure_basis: Option<Vec<String>>) -> PyResult<String> {
+        let basis = parse_pauli_basis(measure_basis)?;
+        lower_to_openqasm3_symbolic(&self.inner, basis.as_deref()).map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (measure_basis=None))]
+    fn to_parametric_qir(&self, measure_basis: Option<Vec<String>>) -> PyResult<String> {
+        let basis = parse_pauli_basis(measure_basis)?;
+        lower_to_parametric_qir(&self.inner, basis.as_deref()).map_err(to_py_err)
+    }
+
+    fn route_sabre(
+        &self,
+        num_physical_qubits: usize,
+        coupling_map: Vec<(usize, usize)>,
+    ) -> PyResult<(PyCircuitSpec, Vec<usize>)> {
+        let (routed, layout) = route_circuit_sabre(&self.inner, num_physical_qubits, &coupling_map)
+            .map_err(to_py_err)?;
+        Ok((PyCircuitSpec { inner: routed }, layout))
+    }
+
     fn check_coupling_map(&self, coupling_map: Vec<(usize, usize)>) -> PyResult<Vec<(usize, usize)>> {
         validate_coupling_map(&self.inner, &coupling_map).map_err(to_py_err)
     }
@@ -589,9 +617,32 @@ impl PyHybridGraph {
     }
 }
 
+fn decode_f64_le(bytes: &[u8], label: &str) -> PyResult<Vec<f64>> {
+    if !bytes.len().is_multiple_of(8) {
+        return Err(PyValueError::new_err(format!(
+            "{label} byte length ({}) must be a multiple of 8",
+            bytes.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 8);
+    for &arr in bytes.as_chunks::<8>().0 {
+        out.push(f64::from_le_bytes(arr));
+    }
+    Ok(out)
+}
+
+fn encode_f64_le(vals: &[f64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 8);
+    for v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
 #[pyfunction]
 #[pyo3(signature = (circuit, batch_inputs, weights, shots=None, noise=None, seed=42))]
 fn run_batch_forward(
+    py: Python<'_>,
     circuit: &PyCircuitSpec,
     batch_inputs: Vec<Vec<f64>>,
     weights: Vec<f64>,
@@ -599,25 +650,64 @@ fn run_batch_forward(
     noise: Option<&PyNoiseConfig>,
     seed: u64,
 ) -> PyResult<(Vec<Vec<f64>>, PyExecutionMetadata)> {
-    let (res, meta) = execute_batch_forward(
-        &circuit.inner,
-        &batch_inputs,
-        &weights,
-        shots,
-        noise.map(|n| &n.inner),
-        seed,
-    )
-    .map_err(to_py_err)?;
+    let c = circuit.inner.clone();
+    let n = noise.map(|nc| nc.inner);
+    let (res, meta) = py
+        .allow_threads(|| execute_batch_forward(&c, &batch_inputs, &weights, shots, n.as_ref(), seed))
+        .map_err(to_py_err)?;
     Ok((res, PyExecutionMetadata { inner: meta }))
 }
 
+#[pyfunction]
+#[pyo3(signature = (circuit, inputs_bytes, batch_size, weights_bytes, shots=None, noise=None, seed=42))]
+#[allow(clippy::too_many_arguments)]
+fn run_batch_forward_bytes<'py>(
+    py: Python<'py>,
+    circuit: &PyCircuitSpec,
+    inputs_bytes: &[u8],
+    batch_size: usize,
+    weights_bytes: &[u8],
+    shots: Option<usize>,
+    noise: Option<&PyNoiseConfig>,
+    seed: u64,
+) -> PyResult<(Bound<'py, PyBytes>, PyExecutionMetadata)> {
+    let flat_x = decode_f64_le(inputs_bytes, "inputs_bytes")?;
+    let weights = decode_f64_le(weights_bytes, "weights_bytes")?;
+    let n_in = circuit.inner.num_inputs;
+    if batch_size * n_in != flat_x.len() {
+        return Err(PyValueError::new_err(format!(
+            "inputs_bytes len {} != batch_size ({batch_size}) * num_inputs ({n_in})",
+            flat_x.len()
+        )));
+    }
+    let batch_inputs: Vec<Vec<f64>> = if n_in == 0 {
+        vec![Vec::new(); batch_size]
+    } else {
+        flat_x.chunks_exact(n_in).map(|s| s.to_vec()).collect()
+    };
+    let c = circuit.inner.clone();
+    let n = noise.map(|nc| nc.inner);
+    let (res, meta) = py
+        .allow_threads(|| execute_batch_forward(&c, &batch_inputs, &weights, shots, n.as_ref(), seed))
+        .map_err(to_py_err)?;
+    let mut flat_out = Vec::with_capacity(batch_size * c.observables.len() * 8);
+    for row in &res {
+        for v in row {
+            flat_out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    Ok((PyBytes::new(py, &flat_out), PyExecutionMetadata { inner: meta }))
+}
+
 type PyVjpResult = (Vec<f64>, Option<Vec<Vec<f64>>>, PyExecutionMetadata);
+type PyVjpBytesResult<'py> = (Bound<'py, PyBytes>, Option<Bound<'py, PyBytes>>, PyExecutionMetadata);
 type PyJacobianResult = (Vec<Vec<f64>>, Vec<Vec<f64>>, PyExecutionMetadata);
 
 #[pyfunction]
 #[pyo3(signature = (circuit, batch_inputs, weights, grad_outputs, method="adjoint", compute_input_grad=true, shots=None, noise=None, seed=42, epsilon=1e-6, perturbation=0.05, spsa_samples=4))]
 #[allow(clippy::too_many_arguments)]
 fn run_batch_vjp(
+    py: Python<'_>,
     circuit: &PyCircuitSpec,
     batch_inputs: Vec<Vec<f64>>,
     weights: Vec<f64>,
@@ -632,18 +722,141 @@ fn run_batch_vjp(
     spsa_samples: usize,
 ) -> PyResult<PyVjpResult> {
     let gm = parse_gradient_method(method, epsilon, perturbation, spsa_samples)?;
-    let (gw, gx, meta) = execute_batch_vjp(
-        &circuit.inner,
-        &batch_inputs,
-        &weights,
-        &grad_outputs,
-        gm,
-        compute_input_grad,
-        shots,
-        noise.map(|n| &n.inner),
-        seed,
-    )
-    .map_err(to_py_err)?;
+    let c = circuit.inner.clone();
+    let n = noise.map(|nc| nc.inner);
+    let (gw, gx, meta) = py
+        .allow_threads(|| {
+            execute_batch_vjp(
+                &c,
+                &batch_inputs,
+                &weights,
+                &grad_outputs,
+                gm,
+                compute_input_grad,
+                shots,
+                n.as_ref(),
+                seed,
+            )
+        })
+        .map_err(to_py_err)?;
+    Ok((gw, gx, PyExecutionMetadata { inner: meta }))
+}
+
+#[pyfunction]
+#[pyo3(signature = (circuit, inputs_bytes, batch_size, weights_bytes, grad_out_bytes, method="adjoint", compute_input_grad=true, shots=None, noise=None, seed=42, epsilon=1e-6, perturbation=0.05, spsa_samples=4))]
+#[allow(clippy::too_many_arguments)]
+fn run_batch_vjp_bytes<'py>(
+    py: Python<'py>,
+    circuit: &PyCircuitSpec,
+    inputs_bytes: &[u8],
+    batch_size: usize,
+    weights_bytes: &[u8],
+    grad_out_bytes: &[u8],
+    method: &str,
+    compute_input_grad: bool,
+    shots: Option<usize>,
+    noise: Option<&PyNoiseConfig>,
+    seed: u64,
+    epsilon: f64,
+    perturbation: f64,
+    spsa_samples: usize,
+) -> PyResult<PyVjpBytesResult<'py>> {
+    let gm = parse_gradient_method(method, epsilon, perturbation, spsa_samples)?;
+    let flat_x = decode_f64_le(inputs_bytes, "inputs_bytes")?;
+    let weights = decode_f64_le(weights_bytes, "weights_bytes")?;
+    let flat_go = decode_f64_le(grad_out_bytes, "grad_out_bytes")?;
+    let n_in = circuit.inner.num_inputs;
+    let n_obs = circuit.inner.observables.len();
+    if batch_size * n_in != flat_x.len() || batch_size * n_obs != flat_go.len() {
+        return Err(PyValueError::new_err("Flat buffer shape mismatch in run_batch_vjp_bytes"));
+    }
+    let batch_inputs: Vec<Vec<f64>> = if n_in == 0 {
+        vec![Vec::new(); batch_size]
+    } else {
+        flat_x.chunks_exact(n_in).map(|s| s.to_vec()).collect()
+    };
+    let grad_outputs: Vec<Vec<f64>> = if n_obs == 0 {
+        vec![Vec::new(); batch_size]
+    } else {
+        flat_go.chunks_exact(n_obs).map(|s| s.to_vec()).collect()
+    };
+    let c = circuit.inner.clone();
+    let n = noise.map(|nc| nc.inner);
+    let (gw, gx, meta) = py
+        .allow_threads(|| {
+            execute_batch_vjp(
+                &c,
+                &batch_inputs,
+                &weights,
+                &grad_outputs,
+                gm,
+                compute_input_grad,
+                shots,
+                n.as_ref(),
+                seed,
+            )
+        })
+        .map_err(to_py_err)?;
+    let gw_bytes = PyBytes::new(py, &encode_f64_le(&gw));
+    let gx_bytes = gx.map(|rows| {
+        let mut flat = Vec::with_capacity(batch_size * n_in * 8);
+        for row in &rows {
+            for v in row {
+                flat.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        PyBytes::new(py, &flat)
+    });
+    Ok((gw_bytes, gx_bytes, PyExecutionMetadata { inner: meta }))
+}
+
+#[pyfunction]
+#[pyo3(signature = (circuit, batch_inputs, weights, max_bond_dim=32, cutoff=1e-10))]
+fn run_mps_forward(
+    py: Python<'_>,
+    circuit: &PyCircuitSpec,
+    batch_inputs: Vec<Vec<f64>>,
+    weights: Vec<f64>,
+    max_bond_dim: usize,
+    cutoff: f64,
+) -> PyResult<(Vec<Vec<f64>>, PyExecutionMetadata)> {
+    let c = circuit.inner.clone();
+    let (res, meta) = py
+        .allow_threads(|| execute_mps_batch_forward(&c, &batch_inputs, &weights, max_bond_dim, cutoff))
+        .map_err(to_py_err)?;
+    Ok((res, PyExecutionMetadata { inner: meta }))
+}
+
+#[pyfunction]
+#[pyo3(signature = (circuit, batch_inputs, weights, grad_outputs, compute_input_grad=true, max_bond_dim=32, cutoff=1e-10, seed=42))]
+#[allow(clippy::too_many_arguments)]
+fn run_mps_vjp(
+    py: Python<'_>,
+    circuit: &PyCircuitSpec,
+    batch_inputs: Vec<Vec<f64>>,
+    weights: Vec<f64>,
+    grad_outputs: Vec<Vec<f64>>,
+    compute_input_grad: bool,
+    max_bond_dim: usize,
+    cutoff: f64,
+    seed: u64,
+) -> PyResult<PyVjpResult> {
+    let c = circuit.inner.clone();
+    let (gw, gx, meta) = py
+        .allow_threads(|| {
+            execute_mps_batch_vjp(
+                &c,
+                &batch_inputs,
+                &weights,
+                &grad_outputs,
+                GradientMethod::ParameterShift,
+                compute_input_grad,
+                max_bond_dim,
+                cutoff,
+                seed,
+            )
+        })
+        .map_err(to_py_err)?;
     Ok((gw, gx, PyExecutionMetadata { inner: meta }))
 }
 
@@ -651,6 +864,7 @@ fn run_batch_vjp(
 #[pyo3(signature = (circuit, inputs, weights, method="adjoint", shots=None, noise=None, seed=42, epsilon=1e-6, perturbation=0.05, spsa_samples=4))]
 #[allow(clippy::too_many_arguments)]
 fn run_jacobian(
+    py: Python<'_>,
     circuit: &PyCircuitSpec,
     inputs: Vec<f64>,
     weights: Vec<f64>,
@@ -663,16 +877,11 @@ fn run_jacobian(
     spsa_samples: usize,
 ) -> PyResult<PyJacobianResult> {
     let gm = parse_gradient_method(method, epsilon, perturbation, spsa_samples)?;
-    let (jw, jx, meta) = compute_jacobian(
-        &circuit.inner,
-        &inputs,
-        &weights,
-        gm,
-        shots,
-        noise.map(|n| &n.inner),
-        seed,
-    )
-    .map_err(to_py_err)?;
+    let c = circuit.inner.clone();
+    let n = noise.map(|nc| nc.inner);
+    let (jw, jx, meta) = py
+        .allow_threads(|| compute_jacobian(&c, &inputs, &weights, gm, shots, n.as_ref(), seed))
+        .map_err(to_py_err)?;
     Ok((jw, jx, PyExecutionMetadata { inner: meta }))
 }
 
@@ -708,14 +917,64 @@ fn load_verified_checkpoint<'py>(
 }
 
 #[pyfunction]
+fn save_verified_checkpoint_v2(
+    py: Python<'_>,
+    path: String,
+    header_json: String,
+    data_region: &[u8],
+) -> PyResult<String> {
+    let bytes = data_region.to_vec();
+    py.allow_threads(|| save_checkpoint_v2(path, &header_json, &bytes))
+        .map_err(to_py_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (path, verify_hash=true))]
+fn inspect_verified_checkpoint_v2(
+    py: Python<'_>,
+    path: String,
+    verify_hash: bool,
+) -> PyResult<(String, String, String, u64)> {
+    py.allow_threads(|| inspect_checkpoint_v2(path, verify_hash))
+        .map_err(to_py_err)
+}
+
+#[pyfunction]
+fn load_verified_checkpoint_v2<'py>(
+    py: Python<'py>,
+    path: String,
+) -> PyResult<(String, Bound<'py, PyBytes>, String)> {
+    let (header, data, digest) = py
+        .allow_threads(|| load_checkpoint_v2(path))
+        .map_err(to_py_err)?;
+    Ok((header, PyBytes::new(py, &data), digest))
+}
+
+#[pyfunction]
 #[pyo3(signature = (circuit, batch_inputs, weights, full_matrix=true))]
 fn run_fubini_study_metric(
+    py: Python<'_>,
     circuit: &PyCircuitSpec,
     batch_inputs: Vec<Vec<f64>>,
     weights: Vec<f64>,
     full_matrix: bool,
 ) -> PyResult<Vec<Vec<f64>>> {
-    compute_fubini_study_metric(&circuit.inner, &batch_inputs, &weights, full_matrix)
+    let c = circuit.inner.clone();
+    py.allow_threads(|| compute_fubini_study_metric(&c, &batch_inputs, &weights, full_matrix))
+        .map_err(to_py_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (circuit, batch_inputs, weights, max_block_size=16))]
+fn run_fubini_study_block_metric(
+    py: Python<'_>,
+    circuit: &PyCircuitSpec,
+    batch_inputs: Vec<Vec<f64>>,
+    weights: Vec<f64>,
+    max_block_size: usize,
+) -> PyResult<Vec<Vec<f64>>> {
+    let c = circuit.inner.clone();
+    py.allow_threads(|| compute_fubini_study_block_metric(&c, &batch_inputs, &weights, max_block_size))
         .map_err(to_py_err)
 }
 
@@ -768,6 +1027,7 @@ fn rust_core_info<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("rayon_threads", worker_count())?;
     d.set_item("max_simulator_qubits", MAX_SIMULATOR_QUBITS)?;
     d.set_item("max_density_matrix_qubits", MAX_DENSITY_MATRIX_QUBITS)?;
+    d.set_item("max_mps_qubits", MAX_MPS_QUBITS)?;
     Ok(d)
 }
 
@@ -778,9 +1038,14 @@ fn _burgq_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCircuitSpec>()?;
     m.add_class::<PyHybridGraph>()?;
     m.add_function(wrap_pyfunction!(run_batch_forward, m)?)?;
+    m.add_function(wrap_pyfunction!(run_batch_forward_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(run_batch_vjp, m)?)?;
+    m.add_function(wrap_pyfunction!(run_batch_vjp_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(run_mps_forward, m)?)?;
+    m.add_function(wrap_pyfunction!(run_mps_vjp, m)?)?;
     m.add_function(wrap_pyfunction!(run_jacobian, m)?)?;
     m.add_function(wrap_pyfunction!(run_fubini_study_metric, m)?)?;
+    m.add_function(wrap_pyfunction!(run_fubini_study_block_metric, m)?)?;
     m.add_function(wrap_pyfunction!(set_memory_budget_mb, m)?)?;
     m.add_function(wrap_pyfunction!(get_memory_stats, m)?)?;
     m.add_function(wrap_pyfunction!(clear_memory_pool, m)?)?;
@@ -788,6 +1053,9 @@ fn _burgq_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(aggregate_qsharp_shots, m)?)?;
     m.add_function(wrap_pyfunction!(save_verified_checkpoint, m)?)?;
     m.add_function(wrap_pyfunction!(load_verified_checkpoint, m)?)?;
+    m.add_function(wrap_pyfunction!(save_verified_checkpoint_v2, m)?)?;
+    m.add_function(wrap_pyfunction!(inspect_verified_checkpoint_v2, m)?)?;
+    m.add_function(wrap_pyfunction!(load_verified_checkpoint_v2, m)?)?;
     m.add_function(wrap_pyfunction!(rust_core_info, m)?)?;
     Ok(())
 }

@@ -15,8 +15,11 @@ def test_rust_workspace_cargo_tests() -> None:
         env["PATH"] = f"{tc};{env.get('PATH', '')}"
         env["RUSTC"] = str(tc / "rustc.exe")
     cargo_exe = str(tc / "cargo.exe") if (tc / "cargo.exe").is_file() else "cargo"
+    cmd = [cargo_exe, "test", "--workspace"]
+    if (root / "target" / "release").is_dir():
+        cmd.append("--release")
     proc = subprocess.run(
-        [cargo_exe, "test", "--workspace"],
+        cmd,
         cwd=str(root),
         env=env,
         capture_output=True,

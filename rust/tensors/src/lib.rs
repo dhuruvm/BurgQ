@@ -518,112 +518,209 @@ impl DensityMatrix {
         }
     }
 
-    /// Apply a general permutation unitary via row/column swaps (used for CNOT, SWAP).
+    /// Apply a general permutation unitary via in-place row/column swaps (zero clone).
     fn apply_index_perm<F>(&mut self, map_idx: F)
     where
         F: Fn(usize) -> usize,
     {
         let dim = self.dim;
-        let mut next = vec![ZERO; dim * dim];
-        let perm: Vec<usize> = (0..dim).map(map_idx).collect();
+        // All supported gates here (CNOT, SWAP) are involutions: map_idx(map_idx(i)) == i.
+        // Swap rows (i < p) then swap columns (i < p) in place!
         for r in 0..dim {
-            let pr = perm[r];
-            for c in 0..dim {
-                let pc = perm[c];
-                next[pr * dim + pc] = self.data[r * dim + c];
+            let pr = map_idx(r);
+            if r < pr {
+                let off_r = r * dim;
+                let off_p = pr * dim;
+                for c in 0..dim {
+                    self.data.swap(off_r + c, off_p + c);
+                }
             }
         }
-        self.data = next;
-    }
-
-    /// Apply a diagonal unitary `diag[i]` to rho: rho_{ij} -> diag[i] * conj(diag[j]) * rho_{ij}.
-    fn apply_diagonal_unitary(&mut self, diag: &[Complex64]) {
-        let dim = self.dim;
         for r in 0..dim {
-            let dr = diag[r];
             let off = r * dim;
             for c in 0..dim {
-                self.data[off + c] *= dr * diag[c].conj();
+                let pc = map_idx(c);
+                if c < pc {
+                    self.data.swap(off + c, off + pc);
+                }
             }
         }
     }
 
-    /// Apply arbitrary Kraus operators {K_k} on qubit `q`: rho -> sum_k K_k rho K_k^dagger.
+    /// Apply arbitrary 1Q Kraus operators `{K_k}` on qubit `q` in-place per 2x2 block (zero matrix clone!).
     pub fn apply_1q_kraus(&mut self, q: usize, kraus: &[Mat2]) {
-        let orig = self.clone();
-        let mut acc = vec![ZERO; self.data.len()];
-        for &k in kraus {
-            let mut branch = orig.clone();
-            branch.apply_1q_matrix(q, k);
-            for (dst, src) in acc.iter_mut().zip(branch.data.iter()) {
-                *dst += *src;
+        let dim = self.dim;
+        let step = 1usize << q;
+        let stride = step << 1;
+        let mut rb = 0;
+        while rb < dim {
+            for r0 in rb..rb + step {
+                let r1 = r0 + step;
+                let off0 = r0 * dim;
+                let off1 = r1 * dim;
+                let mut cb = 0;
+                while cb < dim {
+                    for c0 in cb..cb + step {
+                        let c1 = c0 + step;
+                        let a00 = self.data[off0 + c0];
+                        let a01 = self.data[off0 + c1];
+                        let a10 = self.data[off1 + c0];
+                        let a11 = self.data[off1 + c1];
+                        let mut o00 = ZERO;
+                        let mut o01 = ZERO;
+                        let mut o10 = ZERO;
+                        let mut o11 = ZERO;
+                        for &k in kraus {
+                            let (k00, k01, k10, k11) = (k[0][0], k[0][1], k[1][0], k[1][1]);
+                            // T = K * A
+                            let t00 = k00 * a00 + k01 * a10;
+                            let t01 = k00 * a01 + k01 * a11;
+                            let t10 = k10 * a00 + k11 * a10;
+                            let t11 = k10 * a01 + k11 * a11;
+                            // O += T * K^dagger
+                            let (d00, d01, d10, d11) = (k00.conj(), k10.conj(), k01.conj(), k11.conj());
+                            o00 += t00 * d00 + t01 * d10;
+                            o01 += t00 * d01 + t01 * d11;
+                            o10 += t10 * d00 + t11 * d10;
+                            o11 += t10 * d01 + t11 * d11;
+                        }
+                        self.data[off0 + c0] = o00;
+                        self.data[off0 + c1] = o01;
+                        self.data[off1 + c0] = o10;
+                        self.data[off1 + c1] = o11;
+                    }
+                    cb += stride;
+                }
             }
+            rb += stride;
         }
-        self.data = acc;
     }
 
+    /// Closed-form zero-clone 1Q depolarizing channel:
+    /// rho -> (1 - 3p/4) rho + (p/4)(X rho X + Y rho Y + Z rho Z)
     pub fn apply_depolarizing_1q(&mut self, q: usize, p: f64) {
         if p <= 0.0 {
             return;
         }
-        let s0 = Complex64::new((1.0 - 0.75 * p).sqrt(), 0.0);
-        let sp = Complex64::new((p * 0.25).sqrt(), 0.0);
-        let kraus = [
-            [[s0, ZERO], [ZERO, s0]],
-            [[ZERO, sp], [sp, ZERO]],
-            [[ZERO, -I * sp], [I * sp, ZERO]],
-            [[sp, ZERO], [ZERO, -sp]],
-        ];
-        self.apply_1q_kraus(q, &kraus);
+        let dim = self.dim;
+        let step = 1usize << q;
+        let stride = step << 1;
+        let keep_diag = 1.0 - 0.5 * p;
+        let swap_diag = 0.5 * p;
+        let keep_off = 1.0 - p;
+        let mut rb = 0;
+        while rb < dim {
+            for r0 in rb..rb + step {
+                let r1 = r0 + step;
+                let off0 = r0 * dim;
+                let off1 = r1 * dim;
+                let mut cb = 0;
+                while cb < dim {
+                    for c0 in cb..cb + step {
+                        let c1 = c0 + step;
+                        let a00 = self.data[off0 + c0];
+                        let a11 = self.data[off1 + c1];
+                        self.data[off0 + c0] = a00 * keep_diag + a11 * swap_diag;
+                        self.data[off1 + c1] = a11 * keep_diag + a00 * swap_diag;
+                        self.data[off0 + c1] *= keep_off;
+                        self.data[off1 + c0] *= keep_off;
+                    }
+                    cb += stride;
+                }
+            }
+            rb += stride;
+        }
     }
 
+    /// Closed-form zero-clone 2Q depolarizing channel using exact Pauli-twirl identity:
+    /// (1 - p) rho + (p / 4) Tr_{q0,q1}(rho) \otimes I_4
+    /// (Eliminates all 17 full-matrix clones per 2Q gate!)
     pub fn apply_depolarizing_2q(&mut self, q0: usize, q1: usize, p: f64) {
         if p <= 0.0 {
             return;
         }
-        let orig = self.clone();
-        let mut acc = vec![ZERO; self.data.len()];
-        let w0 = 1.0 - p * 15.0 / 16.0;
-        let wp = p / 16.0;
-        let paulis = [Pauli::I, Pauli::X, Pauli::Y, Pauli::Z];
-        for &p0 in &paulis {
-            for &p1 in &paulis {
-                let w = if p0 == Pauli::I && p1 == Pauli::I { w0 } else { wp };
-                if w <= 0.0 {
+        let dim = self.dim;
+        let m0 = 1usize << q0;
+        let m1 = 1usize << q1;
+        let both = m0 | m1;
+        let keep = 1.0 - p;
+        let depol_diag = p * 0.25;
+        let offsets = [0usize, m1, m0, both];
+
+        for rb in 0..dim {
+            if (rb & both) != 0 {
+                continue;
+            }
+            for cb in 0..dim {
+                if (cb & both) != 0 {
                     continue;
                 }
-                let mut branch = orig.clone();
-                if p0 != Pauli::I {
-                    branch.apply_1q_matrix(q0, pauli_matrix(p0));
-                }
-                if p1 != Pauli::I {
-                    branch.apply_1q_matrix(q1, pauli_matrix(p1));
-                }
-                let wc = Complex64::new(w, 0.0);
-                for (dst, src) in acc.iter_mut().zip(branch.data.iter()) {
-                    *dst += *src * wc;
+                let tr = (0..4).fold(ZERO, |acc, k| {
+                    acc + self.data[(rb | offsets[k]) * dim + (cb | offsets[k])]
+                });
+                let add_diag = tr * depol_diag;
+                for (i, &off_i) in offsets.iter().enumerate() {
+                    let row_off = (rb | off_i) * dim;
+                    for (j, &off_j) in offsets.iter().enumerate() {
+                        let idx = row_off + (cb | off_j);
+                        let scaled = self.data[idx] * keep;
+                        self.data[idx] = if i == j { scaled + add_diag } else { scaled };
+                    }
                 }
             }
         }
-        self.data = acc;
     }
 
+    /// Closed-form zero-clone phase damping: off-diagonal `(b_r != b_c)` scaled by `sqrt(1 - gamma)`.
     pub fn apply_phase_damping(&mut self, q: usize, gamma: f64) {
         if gamma <= 0.0 {
             return;
         }
-        let e0 = [[ONE, ZERO], [ZERO, Complex64::new((1.0 - gamma).sqrt(), 0.0)]];
-        let e1 = [[ZERO, ZERO], [ZERO, Complex64::new(gamma.sqrt(), 0.0)]];
-        self.apply_1q_kraus(q, &[e0, e1]);
+        let dim = self.dim;
+        let mask = 1usize << q;
+        let damp = (1.0 - gamma).sqrt();
+        for r in 0..dim {
+            let r_bit = r & mask;
+            let off = r * dim;
+            for c in 0..dim {
+                if r_bit != (c & mask) {
+                    self.data[off + c] *= damp;
+                }
+            }
+        }
     }
 
+    /// Closed-form zero-clone amplitude damping (`T_1` relaxation) on qubit `q`.
     pub fn apply_amplitude_damping(&mut self, q: usize, gamma: f64) {
         if gamma <= 0.0 {
             return;
         }
-        let e0 = [[ONE, ZERO], [ZERO, Complex64::new((1.0 - gamma).sqrt(), 0.0)]];
-        let e1 = [[ZERO, Complex64::new(gamma.sqrt(), 0.0)], [ZERO, ZERO]];
-        self.apply_1q_kraus(q, &[e0, e1]);
+        let dim = self.dim;
+        let step = 1usize << q;
+        let stride = step << 1;
+        let s = (1.0 - gamma).sqrt();
+        let one_minus_g = 1.0 - gamma;
+        let mut rb = 0;
+        while rb < dim {
+            for r0 in rb..rb + step {
+                let r1 = r0 + step;
+                let off0 = r0 * dim;
+                let off1 = r1 * dim;
+                let mut cb = 0;
+                while cb < dim {
+                    for c0 in cb..cb + step {
+                        let c1 = c0 + step;
+                        let p11 = self.data[off1 + c1];
+                        self.data[off0 + c0] += p11 * gamma;
+                        self.data[off0 + c1] *= s;
+                        self.data[off1 + c0] *= s;
+                        self.data[off1 + c1] = p11 * one_minus_g;
+                    }
+                    cb += stride;
+                }
+            }
+            rb += stride;
+        }
     }
 
     /// Apply a standard unitary gate to the density matrix by evolving its columns/rows.
@@ -658,25 +755,39 @@ impl DensityMatrix {
             }
             GateKind::CZ => {
                 let both = (1usize << qubits[0]) | (1usize << qubits[1]);
-                let diag: Vec<Complex64> = (0..self.dim)
-                    .map(|i| if (i & both) == both { NEG_ONE } else { ONE })
-                    .collect();
-                self.apply_diagonal_unitary(&diag);
+                let dim = self.dim;
+                for r in 0..dim {
+                    let sr = (r & both) == both;
+                    let off = r * dim;
+                    for c in 0..dim {
+                        let sc = (c & both) == both;
+                        if sr != sc {
+                            self.data[off + c] = -self.data[off + c];
+                        }
+                    }
+                }
             }
             GateKind::Rzz => {
                 let half = theta * 0.5;
                 let e_neg = Complex64::new(half.cos(), -half.sin());
                 let e_pos = Complex64::new(half.cos(), half.sin());
+                let e_diff_np = e_neg * e_pos.conj();
+                let e_diff_pn = e_pos * e_neg.conj();
                 let m0 = 1usize << qubits[0];
                 let m1 = 1usize << qubits[1];
-                let diag: Vec<Complex64> = (0..self.dim)
-                    .map(|i| {
-                        let b0 = (i & m0) != 0;
-                        let b1 = (i & m1) != 0;
-                        if b0 == b1 { e_neg } else { e_pos }
-                    })
-                    .collect();
-                self.apply_diagonal_unitary(&diag);
+                let dim = self.dim;
+                for r in 0..dim {
+                    let r_same = ((r & m0) != 0) == ((r & m1) != 0);
+                    let off = r * dim;
+                    for c in 0..dim {
+                        let c_same = ((c & m0) != 0) == ((c & m1) != 0);
+                        if r_same && !c_same {
+                            self.data[off + c] *= e_diff_np;
+                        } else if !r_same && c_same {
+                            self.data[off + c] *= e_diff_pn;
+                        }
+                    }
+                }
             }
             GateKind::Rxx | GateKind::Ryy => {
                 // Conjugate Rzz using basis rotations: X = H Z H, Y = (HSdg) Z (SH)
@@ -729,36 +840,48 @@ impl DensityMatrix {
         }
     }
 
+    /// Zero-clone O(2^n) bitmask computation of `Tr(P * rho)` with symmetric readout attenuation.
     pub fn expectation_pauli_term(&self, term: &PauliTerm, readout_error: f64) -> f64 {
-        let mut rotated = self.clone();
-        // Rotate into Z basis for each non-identity Pauli factor
+        if term.ops.is_empty() {
+            return term.coeff * self.trace();
+        }
+        let mut x_mask = 0usize;
         let mut z_mask = 0usize;
+        let mut y_mask = 0usize;
+        let mut y_count = 0usize;
         for &(q, p) in &term.ops {
+            let bit = 1usize << q;
             match p {
-                Pauli::X => rotated.apply_1q_matrix(q, gate_matrix_1q(GateKind::H, 0.0)),
+                Pauli::X => x_mask |= bit,
                 Pauli::Y => {
-                    rotated.apply_1q_matrix(q, gate_matrix_1q(GateKind::Sdg, 0.0));
-                    rotated.apply_1q_matrix(q, gate_matrix_1q(GateKind::H, 0.0));
+                    x_mask |= bit;
+                    y_mask |= bit;
+                    y_count += 1;
                 }
-                Pauli::Z | Pauli::I => {}
-            }
-            if p != Pauli::I {
-                z_mask |= 1usize << q;
+                Pauli::Z => z_mask |= bit,
+                Pauli::I => {}
             }
         }
-        let mut val = 0.0;
-        for i in 0..rotated.dim {
-            let p_i = rotated.data[i * rotated.dim + i].re;
-            let parity = if ((i & z_mask).count_ones() & 1) == 0 {
-                1.0
-            } else {
-                -1.0
-            };
-            val += parity * p_i;
+        let base_phase = match y_count & 3 {
+            0 => ONE,
+            1 => I,
+            2 => NEG_ONE,
+            3 => NEG_I,
+            _ => unreachable!(),
+        };
+        let dim = self.dim;
+        let mut sum = ZERO;
+        // Tr(P * rho) = sum_idx <flipped|P|idx> * rho[idx, flipped]
+        // Note: <idx ^ x_mask | P | idx> = base_phase * (-1)^{popcount(idx & (z_mask | y_mask))}
+        let zy_mask = z_mask | y_mask;
+        for idx in 0..dim {
+            let flipped = idx ^ x_mask;
+            let z_parity = (idx & zy_mask).count_ones() & 1;
+            let phase = if z_parity == 0 { base_phase } else { -base_phase };
+            sum += phase * self.data[idx * dim + flipped];
         }
-        // Symmetric readout error scales each measured qubit expectation by (1 - 2*e)
         let atten = (1.0 - 2.0 * readout_error).powi(term.locality() as i32);
-        term.coeff * atten * val
+        term.coeff * atten * sum.re
     }
 
     pub fn expectation_observable(&self, obs: &Observable, readout_error: f64) -> f64 {
@@ -781,6 +904,162 @@ fn mat_mul(a: Mat2, b: Mat2) -> Mat2 {
             a[1][0] * b[0][1] + a[1][1] * b[1][1],
         ],
     ]
+}
+
+/// Single-precision dense statevector (`Complex32`) cutting RAM by 2x for large-qubit forward simulation.
+#[derive(Debug, Clone)]
+pub struct StateVectorF32 {
+    pub num_qubits: usize,
+    pub data: Vec<num_complex::Complex32>,
+}
+
+impl StateVectorF32 {
+    pub fn zero(num_qubits: usize) -> Result<Self, BurgQCoreError> {
+        if num_qubits == 0 || num_qubits > MAX_SIMULATOR_QUBITS {
+            return Err(BurgQCoreError::InvalidQubitCount(num_qubits));
+        }
+        let mut data = vec![num_complex::Complex32::new(0.0, 0.0); 1usize << num_qubits];
+        data[0] = num_complex::Complex32::new(1.0, 0.0);
+        Ok(Self { num_qubits, data })
+    }
+
+    pub fn apply_gate(&mut self, kind: GateKind, qubits: &[usize], theta: f64) {
+        use num_complex::Complex32;
+        if !kind.is_two_qubit() {
+            let m = gate_matrix_1q(kind, theta);
+            let m00 = Complex32::new(m[0][0].re as f32, m[0][0].im as f32);
+            let m01 = Complex32::new(m[0][1].re as f32, m[0][1].im as f32);
+            let m10 = Complex32::new(m[1][0].re as f32, m[1][0].im as f32);
+            let m11 = Complex32::new(m[1][1].re as f32, m[1][1].im as f32);
+            let step = 1usize << qubits[0];
+            let stride = step << 1;
+            let dim = self.data.len();
+            let mut base = 0;
+            while base < dim {
+                for i in base..base + step {
+                    let j = i + step;
+                    let a = self.data[i];
+                    let b = self.data[j];
+                    self.data[i] = m00 * a + m01 * b;
+                    self.data[j] = m10 * a + m11 * b;
+                }
+                base += stride;
+            }
+            return;
+        }
+        let (q0, q1) = (qubits[0], qubits[1]);
+        let (m0, m1) = (1usize << q0, 1usize << q1);
+        let dim = self.data.len();
+        match kind {
+            GateKind::CNOT => {
+                for idx in 0..dim {
+                    if (idx & m0) != 0 && (idx & m1) == 0 {
+                        self.data.swap(idx, idx | m1);
+                    }
+                }
+            }
+            GateKind::CZ => {
+                let both = m0 | m1;
+                for (idx, amp) in self.data.iter_mut().enumerate() {
+                    if (idx & both) == both {
+                        *amp = -*amp;
+                    }
+                }
+            }
+            GateKind::SWAP => {
+                for idx in 0..dim {
+                    if (idx & m0) != 0 && (idx & m1) == 0 {
+                        self.data.swap(idx, (idx ^ m0) | m1);
+                    }
+                }
+            }
+            GateKind::Rzz => {
+                let half = (theta * 0.5) as f32;
+                let e_neg = Complex32::new(half.cos(), -half.sin());
+                let e_pos = Complex32::new(half.cos(), half.sin());
+                for (idx, amp) in self.data.iter_mut().enumerate() {
+                    *amp *= if ((idx & m0) != 0) == ((idx & m1) != 0) { e_neg } else { e_pos };
+                }
+            }
+            GateKind::CRx | GateKind::CRy | GateKind::CRz => {
+                let m = gate_matrix_1q(kind, theta);
+                let m00 = Complex32::new(m[0][0].re as f32, m[0][0].im as f32);
+                let m01 = Complex32::new(m[0][1].re as f32, m[0][1].im as f32);
+                let m10 = Complex32::new(m[1][0].re as f32, m[1][0].im as f32);
+                let m11 = Complex32::new(m[1][1].re as f32, m[1][1].im as f32);
+                for idx in 0..dim {
+                    if (idx & m0) != 0 && (idx & m1) == 0 {
+                        let j = idx | m1;
+                        let a = self.data[idx];
+                        let b = self.data[j];
+                        self.data[idx] = m00 * a + m01 * b;
+                        self.data[j] = m10 * a + m11 * b;
+                    }
+                }
+            }
+            GateKind::Rxx | GateKind::Ryy => {
+                let half = (theta * 0.5) as f32;
+                let c = Complex32::new(half.cos(), 0.0);
+                let neg_is = Complex32::new(0.0, -half.sin());
+                let diag_s = if kind == GateKind::Ryy { -neg_is } else { neg_is };
+                let both = m0 | m1;
+                for idx in 0..dim {
+                    if (idx & both) == 0 {
+                        let (i00, i01, i10, i11) = (idx, idx | m1, idx | m0, idx | both);
+                        let (a00, a01, a10, a11) = (self.data[i00], self.data[i01], self.data[i10], self.data[i11]);
+                        self.data[i00] = c * a00 + diag_s * a11;
+                        self.data[i11] = diag_s * a00 + c * a11;
+                        self.data[i01] = c * a01 + neg_is * a10;
+                        self.data[i10] = neg_is * a01 + c * a10;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn expectation_observable(&self, obs: &Observable) -> f64 {
+        use num_complex::Complex32;
+        let mut total = 0.0f64;
+        for term in &obs.terms {
+            if term.ops.is_empty() {
+                let nsq: f64 = self.data.iter().map(|a| a.norm_sqr() as f64).sum();
+                total += term.coeff * nsq;
+                continue;
+            }
+            let (mut x_mask, mut z_mask, mut y_mask, mut y_count) = (0usize, 0usize, 0usize, 0usize);
+            for &(q, p) in &term.ops {
+                let bit = 1usize << q;
+                match p {
+                    Pauli::X => x_mask |= bit,
+                    Pauli::Y => {
+                        x_mask |= bit;
+                        y_mask |= bit;
+                        y_count += 1;
+                    }
+                    Pauli::Z => z_mask |= bit,
+                    Pauli::I => {}
+                }
+            }
+            let base_phase = match y_count & 3 {
+                0 => Complex32::new(1.0, 0.0),
+                1 => Complex32::new(0.0, 1.0),
+                2 => Complex32::new(-1.0, 0.0),
+                3 => Complex32::new(0.0, -1.0),
+                _ => unreachable!(),
+            };
+            let zy_mask = z_mask | y_mask;
+            let mut sum = Complex64::new(0.0, 0.0);
+            for idx in 0..self.data.len() {
+                let flipped = idx ^ x_mask;
+                let ph = if ((idx & zy_mask).count_ones() & 1) == 0 { base_phase } else { -base_phase };
+                let prod = self.data[flipped].conj() * ph * self.data[idx];
+                sum += Complex64::new(prod.re as f64, prod.im as f64);
+            }
+            total += term.coeff * sum.re;
+        }
+        total
+    }
 }
 
 /// Contiguous f64 parameter buffer with basic summary statistics.

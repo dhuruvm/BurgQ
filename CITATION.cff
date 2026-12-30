@@ -5,7 +5,7 @@ type: software
 authors:
   - name: "Dhuruv M"
     alias: "dhuruvm"
-version: "0.2.0"
+version: "1.0.0"
 date-released: "2026-12-30"
 license: MIT
 repository-code: "https://github.com/dhuruvm/BurgQ"

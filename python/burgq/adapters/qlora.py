@@ -83,7 +83,7 @@ class QuantumLoRALayer(nn.Module):
 
 def inject_quantum_lora(
     model: nn.Module,
-    target_modules: Sequence[str] | None = None,
+    target_modules: Sequence[str] | str | None = None,
     *,
     qubits: int = 4,
     q_layers: int = 1,
@@ -95,19 +95,45 @@ def inject_quantum_lora(
     zero_init_head: bool = True,
     seed: int = 42,
 ) -> nn.Module:
-    """Freeze a PyTorch backbone and inject QuantumLoRA adapters into target `nn.Linear` layers."""
+    """Freeze a PyTorch backbone and inject QuantumLoRA adapters into target `nn.Linear` layers.
+
+    `target_modules` may be:
+    - `None`: adapt every `nn.Linear`
+    - a list/tuple of exact names or regex patterns
+    - a single regex string (e.g. `r".*(q_proj|v_proj)$"`)
+    """
+    import re
+
     for p in model.parameters():
         p.requires_grad_(False)
 
-    targets = set(target_modules) if target_modules is not None else None
+    pattern: re.Pattern[str] | None = None
+    targets: set[str] | None = None
+    if isinstance(target_modules, str):
+        pattern = re.compile(target_modules)
+    elif target_modules is not None:
+        targets = set(target_modules)
     replaced = 0
+
+    def _matches(child_name: str, full_name: str) -> bool:
+        if pattern is not None:
+            return bool(pattern.search(full_name) or pattern.search(child_name))
+        if targets is None:
+            return True
+        if child_name in targets or full_name in targets:
+            return True
+        for pat in targets:
+            if any(ch in pat for ch in (".", "*", "+", "?", "[", "]", "(", ")", "^", "$", "|")):
+                if re.search(pat, full_name) or re.search(pat, child_name):
+                    return True
+        return False
 
     def _walk(parent: nn.Module, prefix: str = "") -> None:
         nonlocal replaced
         for child_name, child in list(parent.named_children()):
             full_name = f"{prefix}.{child_name}" if prefix else child_name
             if isinstance(child, nn.Linear):
-                if targets is None or child_name in targets or full_name in targets:
+                if _matches(child_name, full_name):
                     adapter = QuantumLoRALayer(
                         child,
                         qubits=qubits,
@@ -128,7 +154,7 @@ def inject_quantum_lora(
     _walk(model)
     if replaced == 0:
         raise ValueError(
-            f"No nn.Linear layers matched target_modules={list(target_modules) if target_modules else None}"
+            f"No nn.Linear layers matched target_modules={target_modules!r}"
         )
     return model
 
@@ -156,3 +182,43 @@ def adapter_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
         for name, param in model.named_parameters()
         if param.requires_grad
     }
+
+
+def save_lora_adapter(
+    path: str | Any,
+    model: nn.Module,
+    *,
+    metadata: dict[str, Any] | None = None,
+) -> str:
+    """Persist only trainable QuantumLoRA adapter weights in zero-pickle BQCKPT02 format."""
+    from burgq.training.checkpoints import save_state_dict_v2
+
+    state = adapter_state_dict(model)
+    meta = {"format": "burgq_lora_adapter_v2", "summary": adapter_summary(model), **(metadata or {})}
+    return save_state_dict_v2(path, state, metadata=meta)
+
+
+def load_lora_adapter(
+    path: str | Any,
+    model: nn.Module,
+    *,
+    strict: bool = True,
+    map_location: str | torch.device = "cpu",
+) -> dict[str, Any]:
+    """Restore trainable QuantumLoRA adapter weights saved with `save_lora_adapter`."""
+    from burgq.training.checkpoints import load_state_dict_v2
+
+    state, meta, digest = load_state_dict_v2(path, map_location=map_location)
+    named_params = dict(model.named_parameters())
+    missing = []
+    loaded = 0
+    with torch.no_grad():
+        for name, tensor in state.items():
+            if name in named_params:
+                named_params[name].copy_(tensor.to(device=named_params[name].device, dtype=named_params[name].dtype))
+                loaded += 1
+            else:
+                missing.append(name)
+    if strict and missing:
+        raise KeyError(f"Adapter checkpoint keys not found in model: {missing}")
+    return {"sha256": digest, "metadata": meta, "loaded_tensors": loaded}

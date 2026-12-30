@@ -4,14 +4,14 @@ build-backend = "maturin"
 
 [project]
 name = "burgq"
-version = "0.2.0"
+version = "1.0.0"
 description = "BURG Q — Hybrid Quantum-Classical AI Training Framework (Python, Rust, Q#)"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 authors = [{ name = "Dhuruv M" }]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Science/Research",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",

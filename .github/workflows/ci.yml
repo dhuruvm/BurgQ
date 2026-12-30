@@ -12,16 +12,21 @@ env:
 
 jobs:
   rust-and-python:
-    name: Build & Test (Ubuntu, Python 3.12, Rust stable)
-    runs-on: ubuntu-latest
+    name: Build & Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.11", "3.12", "3.13"]
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
           cache: pip
 
       - name: Install Rust stable toolchain
@@ -38,7 +43,8 @@ jobs:
       - name: Rust workspace unit tests
         run: cargo test --workspace
 
-      - name: Install Python dependencies (CPU PyTorch + all extras)
+      - name: Install Python dependencies (CPU PyTorch + optional extras)
+        shell: bash
         run: |
           python -m pip install --upgrade pip
           pip install --index-url https://download.pytorch.org/whl/cpu torch
@@ -51,9 +57,44 @@ jobs:
         run: pytest tests/ -v
 
       - name: CLI smoke checks
+        shell: bash
         run: |
           burgq info
           burgq doctor
           burgq memory
+          burgq jobs --limit 5
           burgq verify-gradients
           burgq qir > /dev/null
+
+  build-wheels:
+    name: Build Wheel (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    needs: rust-and-python
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build wheel with maturin
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --out dist --interpreter python${{ matrix.python-version }}
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: burgq-wheel-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: dist/*.whl

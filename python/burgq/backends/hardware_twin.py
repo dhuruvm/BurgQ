@@ -99,6 +99,7 @@ class CalibratedHardwareTwinBackend(QuantumBackend):
         default_shots: int | None = None,
         optimization_level: int = 2,
         mitigator: Any | None = None,
+        router: str = "rust_sabre",
         name: str = "hardware_twin",
     ) -> None:
         self._name = name
@@ -107,6 +108,7 @@ class CalibratedHardwareTwinBackend(QuantumBackend):
         self.optimization_level = int(optimization_level)
         self.default_shots = default_shots
         self.mitigator = mitigator
+        self.router = router.lower()
         self._noisy = NoisySimulatorBackend(
             depolarizing_1q=depolarizing_1q,
             depolarizing_2q=depolarizing_2q,
@@ -147,18 +149,57 @@ class CalibratedHardwareTwinBackend(QuantumBackend):
         shots: int | None = None,
         seed: int = 42,
     ) -> ExecutionResult:
+        t0 = time.perf_counter()
+        eff_shots = shots if shots is not None else self.default_shots
+        n_phys = max(self.num_qubits, circuit.num_qubits)
+
+        use_rust = self.router == "rust_sabre" and hasattr(circuit, "route_sabre")
+        if use_rust:
+            # Fast single-time native Rust SABRE routing on the symbolic CircuitSpec
+            routed_spec, _layout = circuit.route_sabre(
+                n_phys,
+                [(int(u), int(v)) for u, v in self.coupling_map],
+            )
+            if self.mitigator is not None:
+                exps, total_circs, total_shots = self.mitigator.execute_forward(
+                    self._noisy, routed_spec, batch_inputs, weights, shots=eff_shots, seed=seed
+                )
+            else:
+                res = self._noisy.execute_batch_forward(
+                    routed_spec, batch_inputs, weights, shots=eff_shots, seed=seed
+                )
+                exps = res.expectations
+                total_circs = res.forward_circuits
+                total_shots = res.total_shots
+            elapsed_us = int((time.perf_counter() - t0) * 1_000_000)
+            return ExecutionResult(
+                expectations=exps,
+                forward_circuits=total_circs,
+                backward_circuits=0,
+                total_shots=total_shots,
+                circuit_depth=routed_spec.depth,
+                two_qubit_gates=routed_spec.two_qubit_gates,
+                execution_time_us=elapsed_us,
+                backend_name=self._name,
+                is_hardware=False,
+                noise_active=True,
+                qwc_groups=max(1, len(circuit.qwc_groups())),
+                calibration_metadata={
+                    "coupling_map_qubits": n_phys,
+                    "mitigated": self.mitigator is not None,
+                    "router": "rust_sabre",
+                },
+            )
+
         try:
             from qiskit.transpiler import CouplingMap
             from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
         except ImportError as exc:
             raise BackendUnavailableError(
-                "CalibratedHardwareTwinBackend requires qiskit. Install with: pip install 'burgq[qiskit]'"
+                "CalibratedHardwareTwinBackend with router='qiskit' requires qiskit. Install with: pip install 'burgq[qiskit]'"
             ) from exc
 
-        t0 = time.perf_counter()
-        eff_shots = shots if shots is not None else self.default_shots
         cmap = CouplingMap(self.coupling_map)
-        n_phys = max(self.num_qubits, circuit.num_qubits)
         pm = generate_preset_pass_manager(
             optimization_level=self.optimization_level,
             basis_gates=["rx", "ry", "rz", "cx"],
@@ -211,5 +252,57 @@ class CalibratedHardwareTwinBackend(QuantumBackend):
             is_hardware=False,
             noise_active=True,
             qwc_groups=max(1, len(circuit.qwc_groups())),
-            calibration_metadata={"coupling_map_qubits": n_phys, "mitigated": self.mitigator is not None},
+            calibration_metadata={"coupling_map_qubits": n_phys, "mitigated": self.mitigator is not None, "router": "qiskit"},
+        )
+
+    def execute_batch_vjp(
+        self,
+        circuit: _burgq_core.CircuitSpec,
+        batch_inputs: list[list[float]],
+        weights: list[float],
+        grad_outputs: list[list[float]],
+        method: str = "parameter_shift",
+        compute_input_grad: bool = True,
+        shots: int | None = None,
+        seed: int = 42,
+        epsilon: float = 1e-6,
+        perturbation: float = 0.05,
+        spsa_samples: int = 4,
+    ) -> Any:
+        if self.mitigator is not None:
+            from burgq.mitigation import MitigatedBackendWrapper
+
+            # Route VJP through MitigatedBackendWrapper on the routed spec so gradients match mitigated forward!
+            if self.router == "rust_sabre" and hasattr(circuit, "route_sabre"):
+                n_phys = max(self.num_qubits, circuit.num_qubits)
+                routed_spec, _ = circuit.route_sabre(
+                    n_phys,
+                    [(int(u), int(v)) for u, v in self.coupling_map],
+                )
+                wrapper = MitigatedBackendWrapper(self._noisy, self.mitigator)
+                return wrapper.execute_batch_vjp(
+                    routed_spec,
+                    batch_inputs,
+                    weights,
+                    grad_outputs,
+                    method=method,
+                    compute_input_grad=compute_input_grad,
+                    shots=shots if shots is not None else self.default_shots,
+                    seed=seed,
+                    epsilon=epsilon,
+                    perturbation=perturbation,
+                    spsa_samples=spsa_samples,
+                )
+        return super().execute_batch_vjp(
+            circuit,
+            batch_inputs,
+            weights,
+            grad_outputs,
+            method=method,
+            compute_input_grad=compute_input_grad,
+            shots=shots if shots is not None else self.default_shots,
+            seed=seed,
+            epsilon=epsilon,
+            perturbation=perturbation,
+            spsa_samples=spsa_samples,
         )

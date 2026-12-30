@@ -76,18 +76,34 @@ class EpisodicContextStore:
         self.step += 1
         ts = float(self.step)
         written = 0
-        for i in range(n):
-            if self.count < self.capacity:
-                slot = self.count
-                self.count += 1
-            else:
-                scores = self._effective_scores()
-                slot = int(torch.argmin(scores).item())
-            self.keys[slot] = k_norm[i]
-            self.values[slot] = v_cpu[i]
-            self.importance[slot] = imp[i]
-            self.timestamps[slot] = ts
-            written += 1
+        free = self.capacity - self.count
+        if free > 0:
+            take = min(free, n)
+            end = self.count + take
+            self.keys[self.count : end] = k_norm[:take]
+            self.values[self.count : end] = v_cpu[:take]
+            self.importance[self.count : end] = imp[:take]
+            self.timestamps[self.count : end] = ts
+            self.count = end
+            written += take
+        rem = n - written
+        if rem > 0:
+            # Vectorized O(capacity) eviction selecting the `rem` lowest decayed-importance slots
+            k_rem = k_norm[written:]
+            v_rem = v_cpu[written:]
+            i_rem = imp[written:]
+            if rem >= self.capacity:
+                k_rem = k_rem[-self.capacity :]
+                v_rem = v_rem[-self.capacity :]
+                i_rem = i_rem[-self.capacity :]
+                rem = self.capacity
+            scores = self._effective_scores()
+            _, evict_idx = torch.topk(scores, k=rem, largest=False)
+            self.keys[evict_idx] = k_rem
+            self.values[evict_idx] = v_rem
+            self.importance[evict_idx] = i_rem
+            self.timestamps[evict_idx] = ts
+            written += rem
         return written
 
     def retrieve(
@@ -97,7 +113,11 @@ class EpisodicContextStore:
         top_k: int = 4,
         temperature: float = 0.25,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Retrieve top-k context values differentiably with respect to `queries`."""
+        """Retrieve top-k context values differentiably while keeping the full bank on CPU.
+
+        Performs similarity scoring and `topk` index selection on CPU so only the selected
+        `(B, top_k, value_dim)` slices ever cross PCIe to the GPU (resolving F-15).
+        """
         orig_device = queries.device
         orig_dtype = queries.dtype
         q_2d = queries.reshape(-1, self.key_dim)
@@ -108,14 +128,20 @@ class EpisodicContextStore:
             return empty_v, empty_w
 
         q_norm = torch.nn.functional.normalize(q_2d.float(), dim=-1, eps=1e-8)
-        mem_k = self.keys[: self.count].to(device=orig_device, dtype=torch.float32)
-        mem_v = self.values[: self.count].to(device=orig_device, dtype=torch.float32)
+        with torch.no_grad():
+            q_cpu = q_norm.detach().cpu()
+            mem_k_cpu = self.keys[: self.count]
+            sims_cpu = torch.matmul(q_cpu, mem_k_cpu.t())  # (B, count) on CPU
+            k = min(int(top_k), self.count)
+            _, top_idx_cpu = torch.topk(sims_cpu, k=k, dim=-1)
+            gathered_k_cpu = mem_k_cpu[top_idx_cpu]  # (B, k, key_dim)
+            gathered_v_cpu = self.values[: self.count][top_idx_cpu]  # (B, k, value_dim)
 
-        sims = torch.matmul(q_norm, mem_k.t())  # (B, count)
-        k = min(int(top_k), self.count)
-        top_vals, top_idx = torch.topk(sims, k=k, dim=-1)
-        weights = torch.softmax(top_vals / max(temperature, 1e-4), dim=-1)  # (B, k)
-        gathered_v = mem_v[top_idx]  # (B, k, value_dim)
+        # Transfer ONLY the top-k slices to GPU for differentiable query weighting
+        gathered_k = gathered_k_cpu.to(device=orig_device, dtype=torch.float32)
+        gathered_v = gathered_v_cpu.to(device=orig_device, dtype=torch.float32)
+        top_vals = torch.einsum("bd,bkd->bk", q_norm, gathered_k)
+        weights = torch.softmax(top_vals / max(temperature, 1e-4), dim=-1)
         retrieved = torch.sum(weights.unsqueeze(-1) * gathered_v, dim=1)
         return retrieved.to(dtype=orig_dtype), weights.to(dtype=orig_dtype)
 

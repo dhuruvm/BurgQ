@@ -30,6 +30,48 @@ AZURE_TARGET_SPECS: dict[str, dict[str, Any]] = {
 }
 
 
+def parse_azure_histogram(
+    hist: dict[Any, Any],
+    num_qubits: int,
+    eff_shots: int,
+) -> list[list[int]]:
+    """Parse Azure Quantum result histograms across Q# tuple strings and compact provider bitstrings.
+
+    Fixes `F-01`:
+    - Never inflates zero-probability buckets into fabricated shots.
+    - Supports both Q# tuple keys `"(Zero, One)"` and compact bitstrings `"010"` (IonQ/Rigetti).
+    """
+    bit_rows: list[list[int]] = []
+    for key, prob in hist.items():
+        p_val = float(prob)
+        if p_val <= 0.0:
+            continue
+        count = int(round(p_val * eff_shots))
+        if count <= 0:
+            continue
+        raw = str(key).strip().strip("()[] ")
+        if "," in raw:
+            bits = [
+                1 if tok.strip().lower() in ("1", "one", "true") else 0
+                for tok in raw.split(",")
+                if tok.strip()
+            ]
+        elif raw and all(ch in ("0", "1") for ch in raw):
+            bits = [int(ch) for ch in raw]
+        else:
+            bits = [
+                1 if tok.strip().lower() in ("1", "one", "true") else 0
+                for tok in raw.split()
+                if tok.strip()
+            ]
+        if len(bits) < num_qubits:
+            bits = bits + [0] * (num_qubits - len(bits))
+        elif len(bits) > num_qubits:
+            bits = bits[:num_qubits]
+        bit_rows.extend([bits] * count)
+    return bit_rows
+
+
 class AzureQuantumBackend(QuantumBackend):
     """Submits Q#-compiled QIR jobs to Azure Quantum targets (IonQ, Quantinuum, Rigetti).
 
@@ -55,8 +97,9 @@ class AzureQuantumBackend(QuantumBackend):
         self.location = location or os.environ.get("AZURE_QUANTUM_LOCATION")
         self.default_shots = default_shots
         self._qsharp = QSharpBackend()
+        self._name = f"azure_quantum:{target}"
         self._caps = BackendCapabilities(
-            name=f"azure_quantum:{target}",
+            name=self._name,
             provider="azure_quantum",
             max_qubits=int(spec["max_qubits"]),
             supports_statevector=False,
@@ -196,15 +239,7 @@ class AzureQuantumBackend(QuantumBackend):
                 hist = result.get("histogram") if isinstance(result, dict) else result
                 bit_rows: list[list[int]] = []
                 if isinstance(hist, dict):
-                    for key, prob in hist.items():
-                        count = max(1, int(round(float(prob) * eff_shots)))
-                        cleaned = str(key).strip("()[] ")
-                        bits = [
-                            1 if tok.strip().lower() in ("1", "one", "true") else 0
-                            for tok in cleaned.split(",")
-                            if tok.strip()
-                        ]
-                        bit_rows.extend([bits] * count)
+                    bit_rows = parse_azure_histogram(hist, circuit.num_qubits, eff_shots)
                 agg = _burgq_core.aggregate_qsharp_shots(
                     circuit,
                     [(int(oi), int(ti)) for oi, ti in prog["members"]],

@@ -125,25 +125,29 @@ pub fn validate_compatibility(
     })
 }
 
-/// Optimize a circuit using exact semantics-preserving passes:
-/// 1) Adjacent self-inverse and inverse-pair gate cancellation.
-/// 2) Adjacent same-axis single-qubit rotation merging (constant or identical parameter).
+/// Optimize a circuit using exact wire-DAG semantics-preserving passes:
+/// 1) Wire-local inverse-pair cancellation (catches disjoint-wire pairs like `[H(0), H(1), H(0)]` -> `[H(1)]`).
+/// 2) Wire-local same-axis 1Q rotation merging (constant or identical parameter).
 /// 3) Constant near-zero (mod 2*pi) rotation elimination.
+/// 4) 1Q `SU(2)` Euler `ZYZ` constant gate fusion on runs of >= 3 fixed/constant 1Q gates.
 pub fn optimize_circuit(circuit: &CircuitSpec) -> (CircuitSpec, OptimizationStats) {
     let original_gates = circuit.gates.len();
     let original_depth = circuit.depth();
+    let n_q = circuit.num_qubits;
     let mut gates = circuit.gates.clone();
     let mut cancelled_gates = 0usize;
     let mut merged_rotations = 0usize;
     let mut dropped_identity_rotations = 0usize;
 
-    // Iterate to a fixed point (cancelling inner pairs exposes outer pairs).
+    // Iterate wire-local cancellation + rotation merging to a fixed point.
     let mut changed = true;
     while changed {
         changed = false;
-        let mut next: Vec<GateOp> = Vec::with_capacity(gates.len());
+        let mut active: Vec<Option<GateOp>> = Vec::with_capacity(gates.len());
+        let mut last_on_q: Vec<Option<usize>> = vec![None; n_q];
+
         for gate in gates {
-            // Drop identity constant rotations
+            // Drop identity constant 1Q rotations
             if gate.kind.is_parameterized() && !gate.kind.is_two_qubit() {
                 if let Some(ParamExpr::Constant(c)) = gate.param {
                     if ParamExpr::normalize_angle(c).abs() < 1e-12 {
@@ -153,33 +157,67 @@ pub fn optimize_circuit(circuit: &CircuitSpec) -> (CircuitSpec, OptimizationStat
                     }
                 }
             }
-            if let Some(prev) = next.last().cloned() {
-                // Pass 1: inverse pair cancellation on identical qubits
-                if are_inverse_gates(&prev, &gate) {
-                    next.pop();
-                    cancelled_gates += 2;
-                    changed = true;
-                    continue;
-                }
-                // Pass 2: merge adjacent same-axis 1Q rotations on the same qubit
-                if let Some(merged) = try_merge_rotations(&prev, &gate) {
-                    next.pop();
-                    merged_rotations += 1;
-                    changed = true;
-                    if let Some(ParamExpr::Constant(c)) = merged.param {
-                        if ParamExpr::normalize_angle(c).abs() < 1e-12 {
-                            dropped_identity_rotations += 1;
-                            continue;
+
+            if gate.qubits.len() == 1 {
+                let q = gate.qubits[0];
+                if let Some(prev_idx) = last_on_q[q] {
+                    if let Some(prev) = active[prev_idx].clone() {
+                        if prev.qubits.len() == 1 && prev.qubits[0] == q {
+                            if are_inverse_gates(&prev, &gate) {
+                                active[prev_idx] = None;
+                                last_on_q[q] = find_prev_active_on_qubit(&active, prev_idx, q);
+                                cancelled_gates += 2;
+                                changed = true;
+                                continue;
+                            }
+                            if let Some(merged) = try_merge_rotations(&prev, &gate) {
+                                merged_rotations += 1;
+                                changed = true;
+                                if let Some(ParamExpr::Constant(c)) = merged.param {
+                                    if ParamExpr::normalize_angle(c).abs() < 1e-12 {
+                                        active[prev_idx] = None;
+                                        last_on_q[q] = find_prev_active_on_qubit(&active, prev_idx, q);
+                                        dropped_identity_rotations += 1;
+                                        continue;
+                                    }
+                                }
+                                active[prev_idx] = Some(merged);
+                                continue;
+                            }
                         }
                     }
-                    next.push(merged);
-                    continue;
                 }
+                let new_idx = active.len();
+                active.push(Some(gate));
+                last_on_q[q] = Some(new_idx);
+            } else {
+                let q0 = gate.qubits[0];
+                let q1 = gate.qubits[1];
+                if let (Some(i0), Some(i1)) = (last_on_q[q0], last_on_q[q1]) {
+                    if i0 == i1 {
+                        if let Some(prev) = active[i0].clone() {
+                            if are_inverse_gates(&prev, &gate) {
+                                active[i0] = None;
+                                last_on_q[q0] = find_prev_active_on_qubit(&active, i0, q0);
+                                last_on_q[q1] = find_prev_active_on_qubit(&active, i0, q1);
+                                cancelled_gates += 2;
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let new_idx = active.len();
+                active.push(Some(gate));
+                last_on_q[q0] = Some(new_idx);
+                last_on_q[q1] = Some(new_idx);
             }
-            next.push(gate);
         }
-        gates = next;
+        gates = active.into_iter().flatten().collect();
     }
+
+    // Pass 4: SU(2) ZYZ constant 1Q fusion on runs of >= 3 non-symbolic 1Q gates per wire
+    gates = fuse_constant_1q_runs(&gates, n_q);
 
     let opt = CircuitSpec {
         name: circuit.name.clone(),
@@ -199,6 +237,280 @@ pub fn optimize_circuit(circuit: &CircuitSpec) -> (CircuitSpec, OptimizationStat
         optimized_depth: opt.depth(),
     };
     (opt, stats)
+}
+
+fn find_prev_active_on_qubit(active: &[Option<GateOp>], before: usize, q: usize) -> Option<usize> {
+    for idx in (0..before).rev() {
+        if let Some(ref g) = active[idx] {
+            if g.qubits.contains(&q) {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+type C64 = (f64, f64);
+
+#[inline]
+fn c_add(a: C64, b: C64) -> C64 { (a.0 + b.0, a.1 + b.1) }
+#[inline]
+fn c_mul(a: C64, b: C64) -> C64 { (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0) }
+#[inline]
+fn c_abs(a: C64) -> f64 { (a.0 * a.0 + a.1 * a.1).sqrt() }
+#[inline]
+fn c_arg(a: C64) -> f64 { a.1.atan2(a.0) }
+
+fn u2_mul(a: [[C64; 2]; 2], b: [[C64; 2]; 2]) -> [[C64; 2]; 2] {
+    [
+        [c_add(c_mul(a[0][0], b[0][0]), c_mul(a[0][1], b[1][0])), c_add(c_mul(a[0][0], b[0][1]), c_mul(a[0][1], b[1][1]))],
+        [c_add(c_mul(a[1][0], b[0][0]), c_mul(a[1][1], b[1][0])), c_add(c_mul(a[1][0], b[0][1]), c_mul(a[1][1], b[1][1]))],
+    ]
+}
+
+fn const_gate_u2(g: &GateOp) -> Option<[[C64; 2]; 2]> {
+    if g.qubits.len() != 1 {
+        return None;
+    }
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let theta = match g.param {
+        None => 0.0,
+        Some(ParamExpr::Constant(c)) => c,
+        _ => return None,
+    };
+    let h = theta * 0.5;
+    Some(match g.kind {
+        GateKind::H => [[(s, 0.0), (s, 0.0)], [(s, 0.0), (-s, 0.0)]],
+        GateKind::X => [[(0.0, 0.0), (1.0, 0.0)], [(1.0, 0.0), (0.0, 0.0)]],
+        GateKind::Y => [[(0.0, 0.0), (0.0, -1.0)], [(0.0, 1.0), (0.0, 0.0)]],
+        GateKind::Z => [[(1.0, 0.0), (0.0, 0.0)], [(0.0, 0.0), (-1.0, 0.0)]],
+        GateKind::S => [[(1.0, 0.0), (0.0, 0.0)], [(0.0, 0.0), (0.0, 1.0)]],
+        GateKind::Sdg => [[(1.0, 0.0), (0.0, 0.0)], [(0.0, 0.0), (0.0, -1.0)]],
+        GateKind::T => [[(1.0, 0.0), (0.0, 0.0)], [(0.0, 0.0), (s, s)]],
+        GateKind::Tdg => [[(1.0, 0.0), (0.0, 0.0)], [(0.0, 0.0), (s, -s)]],
+        GateKind::Rx => [[(h.cos(), 0.0), (0.0, -h.sin())], [(0.0, -h.sin()), (h.cos(), 0.0)]],
+        GateKind::Ry => [[(h.cos(), 0.0), (-h.sin(), 0.0)], [(h.sin(), 0.0), (h.cos(), 0.0)]],
+        GateKind::Rz => [[(h.cos(), -h.sin()), (0.0, 0.0)], [(0.0, 0.0), (h.cos(), h.sin())]],
+        _ => return None,
+    })
+}
+
+/// Decompose a 2x2 unitary matrix `U` into `Rz(lambda) -> Ry(theta) -> Rz(phi)` (circuit order).
+fn decompose_zyz(u: [[C64; 2]; 2], q: usize) -> Vec<GateOp> {
+    // Normalize global phase so det(U_su2) = +1
+    let det = c_add(c_mul(u[0][0], u[1][1]), (-c_mul(u[0][1], u[1][0]).0, -c_mul(u[0][1], u[1][0]).1));
+    let phase = -0.5 * c_arg(det);
+    let ph = (phase.cos(), phase.sin());
+    let a = c_mul(u[0][0], ph);
+    let b = c_mul(u[0][1], ph);
+    let c = c_mul(u[1][0], ph);
+    let d = c_mul(u[1][1], ph);
+
+    let abs_a = c_abs(a).clamp(0.0, 1.0);
+    let abs_c = c_abs(c).clamp(0.0, 1.0);
+    let theta = 2.0 * abs_c.atan2(abs_a);
+
+    let (phi, lambda) = if abs_a < 1e-12 {
+        (0.0, c_arg(c) - c_arg(b) + std::f64::consts::PI)
+    } else if abs_c < 1e-12 {
+        (c_arg(d) - c_arg(a), 0.0)
+    } else {
+        let sum = c_arg(d) - c_arg(a);
+        let diff = c_arg(c) - c_arg(b);
+        (0.5 * (sum + diff), 0.5 * (sum - diff))
+    };
+
+    let mut out = Vec::with_capacity(3);
+    for (kind, angle) in [(GateKind::Rz, lambda), (GateKind::Ry, theta), (GateKind::Rz, phi)] {
+        let norm = ParamExpr::normalize_angle(angle);
+        if norm.abs() >= 1e-12 {
+            out.push(GateOp::param_1q(kind, q, ParamExpr::Constant(norm)));
+        }
+    }
+    out
+}
+
+type U2Run = Vec<(usize, [[C64; 2]; 2])>;
+
+fn fuse_constant_1q_runs(gates: &[GateOp], num_qubits: usize) -> Vec<GateOp> {
+    let mut out: Vec<GateOp> = Vec::with_capacity(gates.len());
+    let mut runs: Vec<U2Run> = vec![Vec::new(); num_qubits];
+    let mut keep_flags = vec![true; gates.len()];
+    let mut replacements: Vec<(usize, Vec<GateOp>)> = Vec::new();
+
+    let flush = |q: usize, runs: &mut [U2Run], keep: &mut [bool], repl: &mut Vec<(usize, Vec<GateOp>)>| {
+        if runs[q].len() >= 4 {
+            let mut acc = [[(1.0, 0.0), (0.0, 0.0)], [(0.0, 0.0), (1.0, 0.0)]];
+            for &(idx, m) in &runs[q] {
+                acc = u2_mul(m, acc);
+                keep[idx] = false;
+            }
+            let first_idx = runs[q][0].0;
+            repl.push((first_idx, decompose_zyz(acc, q)));
+        }
+        runs[q].clear();
+    };
+
+    for (gi, g) in gates.iter().enumerate() {
+        if let Some(m) = const_gate_u2(g) {
+            runs[g.qubits[0]].push((gi, m));
+        } else {
+            for &q in &g.qubits {
+                flush(q, &mut runs, &mut keep_flags, &mut replacements);
+            }
+        }
+    }
+    for q in 0..num_qubits {
+        flush(q, &mut runs, &mut keep_flags, &mut replacements);
+    }
+
+    let mut repl_map = std::collections::HashMap::new();
+    for (idx, seq) in replacements {
+        repl_map.insert(idx, seq);
+    }
+    for (gi, g) in gates.iter().enumerate() {
+        if let Some(seq) = repl_map.remove(&gi) {
+            out.extend(seq);
+        } else if keep_flags[gi] {
+            out.push(g.clone());
+        }
+    }
+    out
+}
+
+/// Native Rust SABRE hardware topology router inserting SWAP gates to satisfy `coupling_map`.
+/// Returns `(routed_circuit, final_virtual_to_physical_layout)`.
+pub fn route_circuit_sabre(
+    circuit: &CircuitSpec,
+    num_physical_qubits: usize,
+    coupling_map: &[(usize, usize)],
+) -> Result<(CircuitSpec, Vec<usize>), BurgQCoreError> {
+    circuit.validate()?;
+    let n_v = circuit.num_qubits;
+    if num_physical_qubits < n_v {
+        return Err(BurgQCoreError::IncompatibleConfiguration(format!(
+            "Circuit requires {n_v} qubits, topology has only {num_physical_qubits}"
+        )));
+    }
+    let n_p = num_physical_qubits;
+    // Build undirected adjacency and all-pairs BFS shortest-path distance matrix
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_p];
+    for &(u, v) in coupling_map {
+        if u < n_p && v < n_p && u != v {
+            if !adj[u].contains(&v) {
+                adj[u].push(v);
+            }
+            if !adj[v].contains(&u) {
+                adj[v].push(u);
+            }
+        }
+    }
+    let inf = n_p * 4 + 10;
+    let mut dist = vec![vec![inf; n_p]; n_p];
+    for (src, row) in dist.iter_mut().enumerate() {
+        row[src] = 0;
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(src);
+        while let Some(u) = q.pop_front() {
+            let d = row[u] + 1;
+            for &v in &adj[u] {
+                if row[v] > d {
+                    row[v] = d;
+                    q.push_back(v);
+                }
+            }
+        }
+    }
+
+    let mut v2p: Vec<usize> = (0..n_v).collect();
+    let mut p2v: Vec<Option<usize>> = (0..n_p).map(|p| if p < n_v { Some(p) } else { None }).collect();
+    let mut routed_gates: Vec<GateOp> = Vec::with_capacity(circuit.gates.len() * 2);
+
+    for g in &circuit.gates {
+        if g.qubits.len() == 1 {
+            routed_gates.push(GateOp {
+                kind: g.kind,
+                qubits: vec![v2p[g.qubits[0]]],
+                param: g.param,
+            });
+            continue;
+        }
+        let v0 = g.qubits[0];
+        let v1 = g.qubits[1];
+        let mut guard = 0usize;
+        while dist[v2p[v0]][v2p[v1]] > 1 {
+            guard += 1;
+            if guard > n_p * 8 {
+                return Err(BurgQCoreError::IncompatibleConfiguration(
+                    "Coupling map is disconnected; unable to route two-qubit gate via SABRE".into(),
+                ));
+            }
+            let p0 = v2p[v0];
+            let p1 = v2p[v1];
+            let cur_d = dist[p0][p1];
+            let mut best_swap: Option<(usize, usize, usize)> = None;
+            for &cand in &adj[p0] {
+                let d_new = dist[cand][p1];
+                if d_new < cur_d && best_swap.is_none_or(|b| d_new < b.2) {
+                    best_swap = Some((p0, cand, d_new));
+                }
+            }
+            for &cand in &adj[p1] {
+                let d_new = dist[p0][cand];
+                if d_new < cur_d && best_swap.is_none_or(|b| d_new < b.2) {
+                    best_swap = Some((p1, cand, d_new));
+                }
+            }
+            let Some((sa, sb, _)) = best_swap else {
+                return Err(BurgQCoreError::IncompatibleConfiguration(
+                    "Coupling map cannot reduce gate distance".into(),
+                ));
+            };
+            routed_gates.push(GateOp::fixed_2q(GateKind::SWAP, sa, sb));
+            let va = p2v[sa];
+            let vb = p2v[sb];
+            p2v[sa] = vb;
+            p2v[sb] = va;
+            if let Some(v) = va { v2p[v] = sb; }
+            if let Some(v) = vb { v2p[v] = sa; }
+        }
+        routed_gates.push(GateOp {
+            kind: g.kind,
+            qubits: vec![v2p[v0], v2p[v1]],
+            param: g.param,
+        });
+    }
+
+    // Remap observables to final physical qubits
+    let remapped_obs = circuit
+        .observables
+        .iter()
+        .map(|obs| {
+            let terms = obs
+                .terms
+                .iter()
+                .map(|t| {
+                    let ops = t.ops.iter().map(|&(vq, p)| (v2p[vq], p)).collect();
+                    burgq_core::PauliTerm::new(t.coeff, ops)
+                })
+                .collect();
+            burgq_core::Observable {
+                name: obs.name.clone(),
+                terms,
+            }
+        })
+        .collect();
+
+    let out = CircuitSpec {
+        name: format!("{}_sabre", circuit.name),
+        num_qubits: n_p,
+        num_inputs: circuit.num_inputs,
+        num_weights: circuit.num_weights,
+        gates: routed_gates,
+        observables: remapped_obs,
+    };
+    out.validate()?;
+    Ok((out, v2p))
 }
 
 fn are_inverse_gates(a: &GateOp, b: &GateOp) -> bool {

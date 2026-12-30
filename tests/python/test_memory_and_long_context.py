@@ -43,7 +43,7 @@ def test_memory_budget_and_pool_reuse_and_cache() -> None:
 
     # Budget rejection restores cleanly after context manager exits
     with memory_budget(0.01):
-        with pytest.raises(ValueError, match="memory budget"):
+        with pytest.raises(ValueError, match="(?i)memory budget"):
             _ = bk.execute_batch_forward(build_circuit_spec("variational", qubits=14, n_layers=1), [[0.0] * 14], [0.0] * 28)
 
     plan = recommend_execution_plan(qubits=6, seq_len=512, batch_size=4)

@@ -5,6 +5,8 @@ from burgq.adapters.qlora import (
     adapter_state_dict,
     adapter_summary,
     inject_quantum_lora,
+    load_lora_adapter,
+    save_lora_adapter,
 )
 
 __all__ = [
@@ -12,4 +14,6 @@ __all__ = [
     "adapter_state_dict",
     "adapter_summary",
     "inject_quantum_lora",
+    "load_lora_adapter",
+    "save_lora_adapter",
 ]

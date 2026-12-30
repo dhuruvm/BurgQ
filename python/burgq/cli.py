@@ -1,10 +1,12 @@
-"""BURG Q command-line interface."""
+"""BURG Q interactive multi-theme Studio & command-line interface."""
 
 from __future__ import annotations
 
 import json
+import shlex
 import sys
 from pathlib import Path
+from typing import Any
 
 import click
 
@@ -13,41 +15,135 @@ from burgq.compiler import build_circuit_spec, compile_circuit
 from burgq.config import ProvenanceRecord
 from burgq.training.checkpoints import inspect_checkpoint
 from burgq.training.gradients import verify_layer_gradients
+from burgq.tui import (
+    THEME_ORDER,
+    THEMES,
+    StudioSession,
+    enable_windows_ansi,
+    fg,
+    fg_bold,
+    get_icons,
+    get_theme,
+    gradient_text,
+    read_framed_input,
+    render_banner,
+    render_circuit_ascii,
+    render_expval_bars,
+    render_panel,
+    render_sparkline,
+    render_table,
+    supports_color,
+    supports_unicode,
+    theme_swatch,
+)
 
 
-@click.group()
-def main() -> None:
-    """BURG Q — Hybrid Quantum-Classical AI Training Framework CLI."""
+def _build_session(
+    theme: str | None = None,
+    art: str = "auto",
+    ascii_only: bool = False,
+    no_color: bool = False,
+) -> StudioSession:
+    enable_windows_ansi()
+    use_ascii = bool(ascii_only or not supports_unicode())
+    use_color = supports_color(no_color=no_color)
+    th = get_theme(theme)
+    return StudioSession(
+        theme_name=th.name,
+        art=art,
+        ascii_only=use_ascii,
+        color=use_color,
+    )
 
 
-@main.command()
-@click.option("--json-out", is_flag=True, help="Emit output as JSON.")
-def info(json_out: bool) -> None:
-    """Show BURG Q runtime, Rust core, and Python package provenance."""
-    prov = ProvenanceRecord.capture()
-    from burgq import __version__
-
-    data = {
-        "framework": "BURG Q",
-        "version": __version__,
-        "backends": list_backends(),
-        "provenance": prov.to_dict(),
-    }
-    if json_out:
-        click.echo(json.dumps(data, indent=2))
-    else:
-        click.echo(f"BURG Q v{data['version']}")
-        click.echo(f"Python: {prov.python_version} | Platform: {prov.platform}")
-        click.echo(f"Rust Core: v{prov.rust_core.get('crate_version')} | Rayon threads: {prov.rust_core.get('rayon_threads')} | Max qubits: {prov.rust_core.get('max_simulator_qubits')}")
-        click.echo(f"Backends: {', '.join(data['backends'])}")
-        for k, v in prov.packages.items():
-            click.echo(f"  {k}: {v}")
+def _get_session(ctx: click.Context) -> StudioSession:
+    if isinstance(ctx.obj, StudioSession):
+        return ctx.obj
+    return _build_session()
 
 
-@main.command()
-@click.option("--json-out", is_flag=True, help="Emit output as JSON.")
-def doctor(json_out: bool) -> None:
-    """Run health checks across Rust core, Q# runtime, Qiskit, and hardware credentials."""
+def _rust_info_safe() -> dict[str, Any]:
+    try:
+        from burgq import _burgq_core
+
+        return dict(_burgq_core.rust_core_info())
+    except Exception:
+        return {"crate_version": "0.2.0", "rayon_threads": "?", "max_simulator_qubits": 24}
+
+
+def _memory_budget_safe() -> float:
+    try:
+        from burgq.memory import get_memory_stats
+
+        return float(get_memory_stats()["max_budget_mb"])
+    except Exception:
+        return 2048.0
+
+
+def _render_tips(session: StudioSession) -> str:
+    th = session.theme
+    ic = session.icons
+    c = session.color
+    return "\n".join(
+        [
+            fg_bold(th.primary_rgb, "Tips for getting started:", c),
+            f"  1. {fg(th.accent_rgb, '/help', c)} for all commands, or press {fg(th.secondary_rgb, 'Tab', c)} to autocomplete.",
+            f"  2. Try {fg(th.accent_rgb, '/circuit', c)}, {fg(th.accent_rgb, '/simulate', c)}, or {fg(th.accent_rgb, '/train moons 10', c)} live.",
+            f"  3. Run {fg(th.accent_rgb, '/theme', c)} (or {fg(th.secondary_rgb, 'Ctrl+T', c)}) to switch palettes {ic.bullet} {fg(th.accent_rgb, '/art network', c)} for poster mode.",
+        ]
+    )
+
+
+def _render_welcome(session: StudioSession) -> None:
+    click.echo(render_banner(session.theme, art=session.art, ascii_only=session.ascii_only, color=session.color))
+    click.echo("")
+    click.echo(_render_tips(session))
+    click.echo("")
+
+
+def _render_themes_gallery(session: StudioSession) -> str:
+    th = session.theme
+    ic = session.icons
+    c = session.color
+    rows = []
+    for name in THEME_ORDER:
+        t = THEMES[name]
+        active = f"{ic.ok} " if name == session.theme_name else "  "
+        swatch = theme_swatch(t, ascii_only=session.ascii_only, color=c, width=20)
+        rows.append(
+            [
+                f"{active}{fg_bold(t.primary_rgb, name, c)}",
+                swatch,
+                t.default_art,
+                t.description,
+            ]
+        )
+    lines = render_table(["Theme", "Gradient Swatch", "Default Art", "Description"], rows, th, ascii_only=session.ascii_only, color=c)
+    lines.append("")
+    lines.append(fg(th.muted_rgb, f"Switch with: burgq --theme <name>   or inside studio: /theme <name>   {ic.bullet}   --ascii for pure 7-bit ASCII", c))
+    return render_panel(f"{ic.theme} BURG Q Color Schemes", lines, th, ascii_only=session.ascii_only, color=c)
+
+
+def _render_info_card(session: StudioSession, data: dict[str, Any]) -> str:
+    th = session.theme
+    ic = session.icons
+    c = session.color
+    prov = data["provenance"]
+    ri = prov["rust_core"]
+    lines = [
+        f"{ic.quantum} {fg_bold(th.primary_rgb, 'Framework', c)}:   BURG Q v{data['version']}",
+        f"{ic.spark} {fg_bold(th.primary_rgb, 'Python', c)}:      {prov['python_version']} ({prov['platform']})",
+        f"{ic.circuit} {fg_bold(th.primary_rgb, 'Rust Core', c)}:   v{ri.get('crate_version')} | {ri.get('rayon_threads')} Rayon threads | max {ri.get('max_simulator_qubits')}q",
+        f"{ic.backend} {fg_bold(th.primary_rgb, 'Backends', c)}:    {', '.join(data['backends'])}",
+        "",
+        fg_bold(th.secondary_rgb, "Installed Packages:", c),
+    ]
+    pkg_rows = [[k, str(v)] for k, v in prov["packages"].items()]
+    lines.extend(render_table(["Package", "Version"], pkg_rows, th, ascii_only=session.ascii_only, color=c))
+    return render_panel(f"{ic.quantum} BURG Q Runtime Info", lines, th, ascii_only=session.ascii_only, color=c)
+
+
+def _collect_doctor_checks() -> tuple[bool, dict[str, dict[str, object]]]:
     checks: dict[str, dict[str, object]] = {}
 
     try:
@@ -87,12 +183,509 @@ def doctor(json_out: bool) -> None:
     checks["azure_credentials"] = {"ok": True, **azure_auth.to_dict()}
 
     all_ok = all(bool(v["ok"]) for k, v in checks.items() if k not in ("ibm_credentials", "azure_credentials"))
+    return all_ok, checks
+
+
+def _render_doctor_card(session: StudioSession, all_ok: bool, checks: dict[str, dict[str, object]]) -> str:
+    th = session.theme
+    ic = session.icons
+    c = session.color
+    rows: list[list[str]] = []
+    for name, detail in checks.items():
+        if name in ("ibm_credentials", "azure_credentials"):
+            auth = bool(detail.get("authenticated"))
+            status = fg_bold(th.success_rgb, f"{ic.ok} AUTH", c) if auth else fg_bold(th.warning_rgb, f"{ic.warn} OFFLINE", c)
+            summary = "Authenticated" if auth else "No credentials (honestly blocked for live QPU)"
+        elif detail["ok"]:
+            status = fg_bold(th.success_rgb, f"{ic.ok} PASS", c)
+            if name == "rust_core":
+                d = detail["details"]
+                summary = f"v{d['crate_version']} | {d['rayon_threads']} threads | max {d['max_simulator_qubits']}q"  # type: ignore[index]
+            elif name == "qir_compiler":
+                summary = f"Base Profile LLVM IR ({detail['ir_bytes']} bytes)"
+            else:
+                outs = detail.get("sample_output", [])
+                summary = f"sample={[round(float(x), 4) for x in outs]}"  # type: ignore[union-attr]
+        else:
+            status = fg_bold(th.error_rgb, f"{ic.err} FAIL", c)
+            summary = str(detail.get("error", "error"))
+        rows.append([status, name, summary])
+
+    lines = render_table(["Status", "Subsystem", "Details"], rows, th, ascii_only=session.ascii_only, color=c)
+    lines.append("")
+    verdict = (
+        fg_bold(th.success_rgb, f"{ic.ok} Local runtime healthy and ready.", c)
+        if all_ok
+        else fg_bold(th.error_rgb, f"{ic.err} One or more local checks failed.", c)
+    )
+    lines.append(verdict)
+    return render_panel(f"{ic.spark} BURG Q Doctor", lines, th, ascii_only=session.ascii_only, color=c)
+
+
+def _render_memory_card(session: StudioSession, stats: dict[str, Any], sizing: list[dict[str, Any]]) -> str:
+    th = session.theme
+    ic = session.icons
+    c = session.color
+    max_mb = stats["max_budget_mb"]
+    peak_mb = stats["peak_mb"]
+    header = (
+        f"Budget: {fg_bold(th.primary_rgb, f'{max_mb:.1f} MB', c)}  {ic.bullet}  "
+        f"Peak: {fg(th.accent_rgb, f'{peak_mb:.3f} MB', c)}  {ic.bullet}  "
+        f"Pool reuses: {stats['pooled_reuses']}  {ic.bullet}  "
+        f"Cache: {stats['cache_entries']}/{stats['cache_capacity']} (hits={stats['cache_hits']})"
+    )
+    rows = [
+        [
+            f"{r['qubits']}q",
+            f"{r['statevector_mb']:.4f} MB",
+            f"{r['adjoint_4buf_mb']:.4f} MB",
+            f"{r['density_matrix_mb']:.4f} MB" if r["density_matrix_mb"] is not None else "trajectory",
+        ]
+        for r in sizing
+    ]
+    lines = [header, ""]
+    lines.extend(render_table(["Qubits", "Statevector", "Adjoint 4x", "Density Matrix"], rows, th, ascii_only=session.ascii_only, color=c))
+    return render_panel(f"{ic.memory} BURG Q Memory Arena", lines, th, ascii_only=session.ascii_only, color=c)
+
+
+def _render_circuit_card(session: StudioSession, circuit: str, qubits: int, layers: int) -> str:
+    th = session.theme
+    ic = session.icons
+    c = session.color
+    spec = build_circuit_spec(circuit, qubits=qubits, n_layers=layers)
+    art = compile_circuit(spec, optimize=False)
+    lines = [
+        f"Template: {fg_bold(th.primary_rgb, circuit, c)}  {ic.bullet}  "
+        f"Qubits: {qubits}  {ic.bullet}  Layers: {layers}  {ic.bullet}  "
+        f"Inputs: {spec.num_inputs}  {ic.bullet}  Weights: {spec.num_weights}  {ic.bullet}  "
+        f"Depth: {art.circuit.depth}",
+        "",
+    ]
+    lines.extend(render_circuit_ascii(spec, th, ascii_only=session.ascii_only, color=c))
+    return render_panel(f"{ic.circuit} Quantum Circuit Diagram", lines, th, ascii_only=session.ascii_only, color=c)
+
+
+def _render_simulate_card(session: StudioSession, res: Any, spec: Any) -> str:
+    th = session.theme
+    ic = session.icons
+    c = session.color
+    obs_names = [o["name"] for o in spec.observables_as_dicts()]
+    vals = res.expectations[0]
+    lines = [
+        f"Backend: {fg_bold(th.secondary_rgb, res.backend_name, c)}  {ic.bullet}  "
+        f"Depth: {res.circuit_depth}  {ic.bullet}  "
+        f"2Q Gates: {res.two_qubit_gates}  {ic.bullet}  "
+        f"Shots: {res.total_shots if res.total_shots else 'exact'}  {ic.bullet}  "
+        f"Time: {res.execution_time_us / 1000.0:.2f} ms",
+        "",
+    ]
+    lines.extend(render_expval_bars(obs_names, vals, th, ascii_only=session.ascii_only, color=c))
+    return render_panel(f"{ic.quantum} Simulation Output", lines, th, ascii_only=session.ascii_only, color=c)
+
+
+def _render_grad_card(session: StudioSession, report: dict[str, Any]) -> str:
+    th = session.theme
+    ic = session.icons
+    c = session.color
+    badge = fg_bold(th.success_rgb, f"{ic.ok} PASSED", c) if report["passed"] else fg_bold(th.error_rgb, f"{ic.err} FAILED", c)
+    w_err = report["max_weight_error"]
+    i_err = report["max_input_error"]
+    lines = [
+        f"Status: {badge}   {ic.bullet}   Method: {report['gradient_method']}   {ic.bullet}   Backend: {report['backend']}",
+        f"Max Weight Error: {fg(th.primary_rgb, f'{w_err:.3e}', c)}   (tol={report['tolerance']:.1e})",
+        f"Max Input Error:  {fg(th.primary_rgb, f'{i_err:.3e}', c)}   (eps={report['epsilon']:.1e})",
+    ]
+    return render_panel(f"{ic.grad} Gradient Verification", lines, th, ascii_only=session.ascii_only, color=c)
+
+
+def _render_ckpt_card(session: StudioSession, info: dict[str, Any]) -> str:
+    th = session.theme
+    ic = session.icons
+    c = session.color
+    meta = info.get("metadata", {})
+    lines = [
+        f"{ic.lock} {fg_bold(th.success_rgb, 'SHA-256 VERIFIED', c)}: {info['sha256']}",
+        f"Format: {info.get('format', 'BQCKPT02')}  {ic.bullet}  Epoch: {meta.get('epoch')}  {ic.bullet}  Tensors: {info.get('num_tensors', len(info.get('buffers', {})))}",
+        f"Metrics: {json.dumps(meta.get('metrics', {}))}",
+    ]
+    return render_panel(f"{ic.lock} Checkpoint Inspection", lines, th, ascii_only=session.ascii_only, color=c)
+
+
+def _render_jobs_card(session: StudioSession, jobs: list[dict[str, Any]], db_path: str) -> str:
+    th = session.theme
+    ic = session.icons
+    c = session.color
+    if not jobs:
+        lines = [
+            fg(th.muted_rgb, f"No cloud QPU jobs recorded in ledger: {db_path}", c),
+            fg(th.muted_rgb, "Jobs submitted via IBMQuantumBackend / AzureQuantumBackend appear here.", c),
+        ]
+        return render_panel(f"{ic.hardware} BURG Q Job Ledger", lines, th, ascii_only=session.ascii_only, color=c)
+    rows = [
+        [
+            str(j.get("job_id", ""))[:18],
+            str(j.get("provider", "")),
+            str(j.get("target", "")),
+            str(j.get("shots", "")),
+            str(j.get("status", "")),
+        ]
+        for j in jobs
+    ]
+    lines = render_table(["Job ID", "Provider", "Target", "Shots", "Status"], rows, th, ascii_only=session.ascii_only, color=c)
+    lines.append("")
+    lines.append(fg(th.muted_rgb, f"Ledger DB: {db_path}", c))
+    return render_panel(f"{ic.hardware} BURG Q Job Ledger", lines, th, ascii_only=session.ascii_only, color=c)
+
+
+def _run_train_with_ui(
+    session: StudioSession,
+    *,
+    dataset: str = "moons",
+    epochs: int = 12,
+    qubits: int | None = None,
+    backend: str | None = None,
+    seed: int = 42,
+    checkpoint_dir: str | None = None,
+) -> dict[str, float]:
+    from burgq import HybridModel, Trainer, data, layers
+
+    nq = qubits if qubits is not None else session.qubits
+    bk = backend if backend is not None else session.backend
+    if dataset == "moons":
+        tr, te = data.make_quantum_moons(seed=seed)
+        n_classes = 2
+    elif dataset == "iris":
+        tr, te = data.load_iris_dataset(seed=seed)
+        n_classes = 3
+    else:
+        tr, te = data.make_parity_dataset(n_bits=nq, seed=seed)
+        n_classes = 2
+
+    th = session.theme
+    ic = session.icons
+    c = session.color
+    model = HybridModel(
+        classical=layers.Dense(nq, activation="tanh"),
+        quantum=layers.QuantumLayer(qubits=nq, circuit=session.circuit, n_layers=session.layers, backend=bk, seed=seed),
+        output=layers.Dense(n_classes),
+    )
+    trainer = Trainer(model=model, optimizer="adam", learning_rate=0.05, seed=seed, verbose=False)
+    history = trainer.fit(tr, val_data=te, epochs=epochs, batch_size=32, checkpoint_dir=checkpoint_dir)
+    final = trainer.evaluate(te)
+
+    losses = [h.train_loss for h in history]
+    val_accs = [float(h.val_acc) for h in history if h.val_acc is not None]
+    total_circs = sum(h.forward_circuits + h.backward_circuits for h in history)
+    total_s = sum(h.wall_time_s for h in history)
+
+    final_loss = float(final["loss"])
+    final_acc = float(final.get("accuracy", 0.0))
+    lines = [
+        f"Dataset: {fg_bold(th.primary_rgb, dataset, c)}  {ic.bullet}  Qubits: {nq}  {ic.bullet}  Backend: {bk}  {ic.bullet}  Epochs: {epochs}",
+        f"Loss Curve: {fg(th.accent_rgb, render_sparkline(losses, ascii_only=session.ascii_only), c)}  ({losses[0]:.4f} {ic.arrow} {losses[-1]:.4f})",
+    ]
+    if val_accs:
+        lines.append(
+            f"Val Acc:    {fg(th.success_rgb, render_sparkline(val_accs, ascii_only=session.ascii_only), c)}  ({val_accs[0]:.3f} {ic.arrow} {val_accs[-1]:.3f})"
+        )
+    lines.extend(
+        [
+            "",
+            f"Final Test Loss: {fg_bold(th.primary_rgb, f'{final_loss:.4f}', c)}  {ic.bullet}  "
+            f"Accuracy: {fg_bold(th.success_rgb, f'{final_acc:.3f}', c)}  {ic.bullet}  "
+            f"Macro F1: {final.get('macro_f1', 0.0):.3f}",
+            f"Circuits: {total_circs}  {ic.bullet}  Wall Time: {total_s:.2f} s",
+        ]
+    )
+    click.echo(render_panel(f"{ic.spark} Hybrid Training Summary", lines, th, ascii_only=session.ascii_only, color=c))
+    return final
+
+
+def _render_studio_help(session: StudioSession) -> str:
+    th = session.theme
+    ic = session.icons
+    c = session.color
+    rows = [
+        [fg(th.accent_rgb, "/help", c), "Show this command guide"],
+        [fg(th.accent_rgb, "/theme [name]", c), f"Show swatches or switch palette ({', '.join(THEME_ORDER)})"],
+        [fg(th.accent_rgb, "/art [gemini|network|both]", c), "Switch or preview banner ASCII artwork"],
+        [fg(th.accent_rgb, "/ascii [on|off]", c), "Toggle pure 7-bit ASCII vs Unicode icons & borders"],
+        [fg(th.accent_rgb, "/use key=val ...", c), "Set qubits, layers, circuit, backend, gradient, or shots"],
+        [fg(th.accent_rgb, "/circuit [tpl] [q] [L]", c), "Draw color-coded ASCII quantum circuit diagram"],
+        [fg(th.accent_rgb, "/simulate [shots]", c), "Run active circuit & render signed expectation bars"],
+        [fg(th.accent_rgb, "/verify-gradients", c), "Verify analytical gradients vs finite differences"],
+        [fg(th.accent_rgb, "/compile [mlir|bhir|openqasm3]", c), "Emit BHIR, MLIR dialect, or OpenQASM 3.0"],
+        [fg(th.accent_rgb, "/qir [base|adaptive_ri]", c), "Compile active circuit through Q# to QIR LLVM IR"],
+        [fg(th.accent_rgb, "/train [moons|iris|parity] [ep]", c), "Train a hybrid model with sparkline telemetry"],
+        [fg(th.accent_rgb, "/info | /doctor | /memory | /jobs", c), "Inspect runtime, health, RAM arena, and QPU jobs"],
+        [fg(th.accent_rgb, "/clear | /quit", c), "Redraw welcome screen or exit BURG Q Studio"],
+    ]
+    lines = render_table(["Command", "Description"], rows, th, ascii_only=session.ascii_only, color=c)
+    lines.append("")
+    lines.append(fg(th.muted_rgb, f"Tip: Press Ctrl+T at any prompt to cycle color schemes live {ic.bullet} Tab completes /commands.", c))
+    return render_panel(f"{ic.quantum} BURG Q Studio Commands", lines, th, ascii_only=session.ascii_only, color=c)
+
+
+def _handle_slash_command(session: StudioSession, raw: str) -> bool:
+    """Execute one slash command inside BURG Q Studio. Returns False to exit."""
+    th = session.theme
+    ic = session.icons
+    c = session.color
+    text = raw.strip()
+    if not text:
+        return True
+    try:
+        parts = shlex.split(text)
+    except ValueError as exc:
+        click.echo(fg(th.error_rgb, f"{ic.err} Parse error: {exc}", c))
+        return True
+    cmd = parts[0].lower()
+    if not cmd.startswith("/"):
+        cmd = "/" + cmd
+    args = parts[1:]
+
+    try:
+        if cmd in ("/quit", "/exit", "/q"):
+            click.echo(fg(th.muted_rgb, f"{ic.quantum} Exiting BURG Q Studio.", c))
+            return False
+        if cmd == "/help":
+            click.echo(_render_studio_help(session))
+        elif cmd == "/clear":
+            if sys.stdout.isatty():
+                click.clear()
+            _render_welcome(session)
+        elif cmd == "/theme":
+            if not args:
+                click.echo(_render_themes_gallery(session))
+            else:
+                new_th = get_theme(args[0])
+                session.theme_name = new_th.name
+                click.echo(
+                    f"{fg_bold(new_th.success_rgb, get_icons(session.ascii_only).ok, c)} "
+                    f"Switched theme to {gradient_text(new_th.label, new_th.gradient_stops, c, is_bold=True)} "
+                    f"{theme_swatch(new_th, ascii_only=session.ascii_only, color=c, width=16)}"
+                )
+        elif cmd == "/art":
+            mode = args[0].lower() if args else "auto"
+            if mode not in ("auto", "gemini", "network", "both"):
+                raise ValueError("Use: /art auto|gemini|network|both")
+            if mode != "both":
+                session.art = mode
+            click.echo(render_banner(session.theme, art=mode, ascii_only=session.ascii_only, color=c))
+        elif cmd == "/ascii":
+            if args and args[0].lower() in ("on", "true", "1"):
+                session.ascii_only = True
+            elif args and args[0].lower() in ("off", "false", "0"):
+                session.ascii_only = False
+            else:
+                session.ascii_only = not session.ascii_only
+            new_ic = session.icons
+            state = "ASCII-only" if session.ascii_only else "Unicode"
+            click.echo(fg(th.primary_rgb, f"{new_ic.ok} Icon & border mode set to {state}.", c))
+        elif cmd == "/use":
+            if not args:
+                click.echo(
+                    f"Active: qubits={session.qubits} layers={session.layers} circuit={session.circuit} "
+                    f"backend={session.backend} gradient={session.gradient} shots={session.shots}"
+                )
+            else:
+                for kv in args:
+                    if "=" not in kv:
+                        raise ValueError(f"Expected key=value, got '{kv}'")
+                    k, v = kv.split("=", 1)
+                    k = k.lower().strip()
+                    if k == "qubits":
+                        session.qubits = max(1, int(v))
+                    elif k == "layers":
+                        session.layers = max(1, int(v))
+                    elif k == "circuit":
+                        session.circuit = v
+                    elif k == "backend":
+                        session.backend = v
+                    elif k == "gradient":
+                        session.gradient = v
+                    elif k == "shots":
+                        session.shots = None if v.lower() in ("none", "exact", "0") else int(v)
+                    else:
+                        raise ValueError(f"Unknown setting '{k}'. Valid: qubits, layers, circuit, backend, gradient, shots.")
+                click.echo(fg(th.success_rgb, f"{ic.ok} Updated: qubits={session.qubits}, layers={session.layers}, circuit={session.circuit}, backend={session.backend}, shots={session.shots}", c))
+        elif cmd == "/info":
+            from burgq import __version__
+
+            prov = ProvenanceRecord.capture()
+            data = {"framework": "BURG Q", "version": __version__, "backends": list_backends(), "provenance": prov.to_dict()}
+            click.echo(_render_info_card(session, data))
+        elif cmd == "/doctor":
+            all_ok, checks = _collect_doctor_checks()
+            click.echo(_render_doctor_card(session, all_ok, checks))
+        elif cmd == "/memory":
+            from burgq.memory import estimate_circuit_memory_mb, get_memory_stats
+
+            stats = get_memory_stats()
+            sizing = [
+                {
+                    "qubits": n,
+                    "statevector_mb": round(estimate_circuit_memory_mb(n, density_matrix=False), 6),
+                    "adjoint_4buf_mb": round(estimate_circuit_memory_mb(n, density_matrix=False) * 4.0, 6),
+                    "density_matrix_mb": round(estimate_circuit_memory_mb(n, density_matrix=True), 6) if n <= 12 else None,
+                }
+                for n in (4, 8, 12, 16, 20, 24)
+            ]
+            click.echo(_render_memory_card(session, stats, sizing))
+        elif cmd == "/jobs":
+            from burgq.backends.ledger import JobLedger
+
+            limit = int(args[0]) if args else 10
+            ledger = JobLedger()
+            click.echo(_render_jobs_card(session, ledger.list_jobs(limit=limit), str(ledger.db_path)))
+        elif cmd == "/circuit":
+            tpl = args[0] if len(args) >= 1 else session.circuit
+            nq = int(args[1]) if len(args) >= 2 else session.qubits
+            nl = int(args[2]) if len(args) >= 3 else session.layers
+            click.echo(_render_circuit_card(session, tpl, nq, nl))
+        elif cmd == "/simulate":
+            shots = int(args[0]) if args else session.shots
+            spec = build_circuit_spec(session.circuit, qubits=session.qubits, n_layers=session.layers)
+            bk = get_backend(session.backend)
+            inputs = [[0.25 * (i + 1) for i in range(spec.num_inputs)]]
+            weights = [0.15 * (i + 1) for i in range(spec.num_weights)]
+            res = bk.execute_batch_forward(spec, inputs, weights, shots=shots, seed=42)
+            click.echo(_render_simulate_card(session, res, spec))
+        elif cmd == "/verify-gradients":
+            from burgq.layers import QuantumLayer
+
+            grad_m = "adjoint" if session.gradient == "auto" else session.gradient
+            layer = QuantumLayer(
+                qubits=min(session.qubits, 4),
+                circuit=session.circuit,
+                n_layers=session.layers,
+                gradient=grad_m,
+                backend=session.backend,
+                auto_project_inputs=False,
+            )
+            rep = verify_layer_gradients(layer, atol=1e-5)
+            click.echo(_render_grad_card(session, rep))
+        elif cmd == "/compile":
+            fmt = args[0].lower() if args else "mlir"
+            spec = build_circuit_spec(session.circuit, qubits=session.qubits, n_layers=session.layers)
+            art = compile_circuit(spec, gradient_method=session.gradient, backend_name=session.backend)
+            raw_ir = art.mlir_text if fmt == "mlir" else art.bhir_json if fmt == "bhir" else art.to_openqasm3([0.1] * spec.num_inputs, [0.2] * spec.num_weights)
+            click.echo(render_panel(f"{ic.circuit} Compiled {fmt.upper()}", raw_ir.splitlines()[:32], th, ascii_only=session.ascii_only, color=c))
+        elif cmd == "/qir":
+            from burgq.backends.qsharp_backend import QSharpBackend
+
+            profile = args[0].lower() if args else "base"
+            spec = build_circuit_spec(session.circuit, qubits=session.qubits, n_layers=session.layers)
+            ir = QSharpBackend().compile_qir(spec, [0.2 * (i + 1) for i in range(spec.num_inputs)], [0.1 * (i + 1) for i in range(spec.num_weights)], target_profile=profile)
+            ir_lines = ir.splitlines()
+            preview = ir_lines[:24] + ([fg(th.muted_rgb, f"... ({len(ir_lines) - 24} more lines)", c)] if len(ir_lines) > 24 else [])
+            click.echo(render_panel(f"{ic.quantum} QIR LLVM IR ({profile}, {len(ir.encode('utf-8'))} bytes)", preview, th, ascii_only=session.ascii_only, color=c))
+        elif cmd == "/train":
+            ds = args[0].lower() if len(args) >= 1 else "moons"
+            ep = int(args[1]) if len(args) >= 2 else 10
+            _run_train_with_ui(session, dataset=ds, epochs=ep)
+        else:
+            click.echo(fg(th.warning_rgb, f"{ic.warn} Unknown command '{cmd}'. Type /help for available commands.", c))
+    except Exception as exc:
+        click.echo(fg(th.error_rgb, f"{ic.err} {exc}", c))
+    return True
+
+
+def run_interactive_shell(session: StudioSession) -> None:
+    """Launch the interactive BURG Q Studio REPL."""
+    _render_welcome(session)
+    rust_info = _rust_info_safe()
+    while True:
+        budget_mb = _memory_budget_safe()
+        raw = read_framed_input(session, rust_info, budget_mb)
+        if raw is None:
+            break
+        if not _handle_slash_command(session, raw):
+            break
+
+
+@click.group(invoke_without_command=True)
+@click.option("--theme", type=click.Choice(THEME_ORDER, case_sensitive=False), default=None, help="Color scheme for banners, icons, and panels.")
+@click.option("--art", type=click.Choice(["auto", "gemini", "network"], case_sensitive=False), default="auto", help="Banner artwork style.")
+@click.option("--ascii", "ascii_only", is_flag=True, help="Use pure 7-bit ASCII icons, borders, and banners.")
+@click.option("--no-color", is_flag=True, help="Disable ANSI color escapes.")
+@click.pass_context
+def main(ctx: click.Context, theme: str | None, art: str, ascii_only: bool, no_color: bool) -> None:
+    """BURG Q — Interactive Hybrid Quantum-Classical AI Studio CLI."""
+    session = _build_session(theme=theme, art=art.lower(), ascii_only=ascii_only, no_color=no_color)
+    ctx.obj = session
+    if ctx.invoked_subcommand is None:
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            run_interactive_shell(session)
+        else:
+            _render_welcome(session)
+            click.echo(_render_studio_help(session))
+
+
+@main.command()
+@click.pass_context
+def shell(ctx: click.Context) -> None:
+    """Launch the interactive BURG Q Studio REPL."""
+    run_interactive_shell(_get_session(ctx))
+
+
+@main.command()
+@click.pass_context
+def themes(ctx: click.Context) -> None:
+    """Preview all 6 BURG Q color schemes with gradient swatches."""
+    click.echo(_render_themes_gallery(_get_session(ctx)))
+
+
+@main.command()
+@click.option("--style", type=click.Choice(["auto", "gemini", "network", "both"], case_sensitive=False), default="auto", show_default=True)
+@click.pass_context
+def banner(ctx: click.Context, style: str) -> None:
+    """Render the BURG Q ASCII/ANSI pixel banners and halftone Bloch sphere."""
+    session = _get_session(ctx)
+    art_mode = session.art if style.lower() == "auto" else style.lower()
+    click.echo(render_banner(session.theme, art=art_mode, ascii_only=session.ascii_only, color=session.color))
+
+
+@main.command("circuit")
+@click.option("--circuit", "circuit_name", default="variational", show_default=True)
+@click.option("--qubits", default=4, type=int, show_default=True)
+@click.option("--layers", default=1, type=int, show_default=True)
+@click.pass_context
+def circuit_cmd(ctx: click.Context, circuit_name: str, qubits: int, layers: int) -> None:
+    """Draw a color-coded multi-wire ASCII/Unicode quantum circuit diagram."""
+    click.echo(_render_circuit_card(_get_session(ctx), circuit_name, qubits, layers))
+
+
+@main.command()
+@click.option("--json-out", is_flag=True, help="Emit output as JSON.")
+@click.pass_context
+def info(ctx: click.Context, json_out: bool) -> None:
+    """Show BURG Q runtime, Rust core, and Python package provenance."""
+    prov = ProvenanceRecord.capture()
+    from burgq import __version__
+
+    data = {
+        "framework": "BURG Q",
+        "version": __version__,
+        "backends": list_backends(),
+        "provenance": prov.to_dict(),
+    }
+    if json_out:
+        click.echo(json.dumps(data, indent=2))
+    else:
+        click.echo(_render_info_card(_get_session(ctx), data))
+
+
+@main.command()
+@click.option("--json-out", is_flag=True, help="Emit output as JSON.")
+@click.pass_context
+def doctor(ctx: click.Context, json_out: bool) -> None:
+    """Run health checks across Rust core, Q# runtime, Qiskit, and hardware credentials."""
+    all_ok, checks = _collect_doctor_checks()
     if json_out:
         click.echo(json.dumps({"healthy": all_ok, "checks": checks}, indent=2))
     else:
-        for name, detail in checks.items():
-            status = "PASS" if detail["ok"] else "FAIL"
-            click.echo(f"[{status}] {name}: {detail}")
+        click.echo(_render_doctor_card(_get_session(ctx), all_ok, checks))
     if not all_ok:
         sys.exit(1)
 
@@ -123,14 +716,19 @@ def compile_cmd(circuit: str, qubits: int, layers: int, backend: str, gradient: 
 @click.option("--backend", default="rust_simulator", show_default=True)
 @click.option("--shots", default=None, type=int)
 @click.option("--seed", default=42, type=int, show_default=True)
-def simulate(circuit: str, qubits: int, layers: int, backend: str, shots: int | None, seed: int) -> None:
+@click.option("--pretty", is_flag=True, help="Render themed panel with signed expectation bars.")
+@click.pass_context
+def simulate(ctx: click.Context, circuit: str, qubits: int, layers: int, backend: str, shots: int | None, seed: int, pretty: bool) -> None:
     """Execute a circuit simulation and print expectation values & telemetry."""
     spec = build_circuit_spec(circuit, qubits=qubits, n_layers=layers)
     bk = get_backend(backend)
     inputs = [[0.25 * (i + 1) for i in range(spec.num_inputs)]]
     weights = [0.15 * (i + 1) for i in range(spec.num_weights)]
     res = bk.execute_batch_forward(spec, inputs, weights, shots=shots, seed=seed)
-    click.echo(json.dumps(res.to_dict(), indent=2))
+    if pretty:
+        click.echo(_render_simulate_card(_get_session(ctx), res, spec))
+    else:
+        click.echo(json.dumps(res.to_dict(), indent=2))
 
 
 @main.command()
@@ -156,7 +754,11 @@ def qir(circuit: str, qubits: int, layers: int, profile: str) -> None:
 @click.option("--gradient", default="adjoint", show_default=True)
 @click.option("--backend", default="rust_simulator", show_default=True)
 @click.option("--tol", default=1e-5, type=float, show_default=True)
-def verify_gradients_cmd(qubits: int, circuit: str, layers: int, gradient: str, backend: str, tol: float) -> None:
+@click.option("--pretty", is_flag=True, help="Render themed gradient verification card.")
+@click.pass_context
+def verify_gradients_cmd(
+    ctx: click.Context, qubits: int, circuit: str, layers: int, gradient: str, backend: str, tol: float, pretty: bool
+) -> None:
     """Compare analytical quantum gradients against central finite differences."""
     from burgq.layers import QuantumLayer
 
@@ -169,7 +771,10 @@ def verify_gradients_cmd(qubits: int, circuit: str, layers: int, gradient: str, 
         auto_project_inputs=False,
     )
     report = verify_layer_gradients(layer, atol=tol)
-    click.echo(json.dumps(report, indent=2))
+    if pretty:
+        click.echo(_render_grad_card(_get_session(ctx), report))
+    else:
+        click.echo(json.dumps(report, indent=2))
     if not report["passed"]:
         sys.exit(1)
 
@@ -181,29 +786,50 @@ def verify_gradients_cmd(qubits: int, circuit: str, layers: int, gradient: str, 
 @click.option("--backend", default="rust_simulator", show_default=True)
 @click.option("--seed", default=42, type=int, show_default=True)
 @click.option("--checkpoint-dir", default=None, type=str)
-def train(dataset: str, epochs: int, qubits: int, backend: str, seed: int, checkpoint_dir: str | None) -> None:
+@click.option("--json-out", is_flag=True, help="Emit final metrics as JSON.")
+@click.pass_context
+def train(
+    ctx: click.Context,
+    dataset: str,
+    epochs: int,
+    qubits: int,
+    backend: str,
+    seed: int,
+    checkpoint_dir: str | None,
+    json_out: bool,
+) -> None:
     """Train a hybrid classifier on a benchmark dataset."""
-    from burgq import HybridModel, Trainer, data, layers
+    if json_out:
+        from burgq import HybridModel, Trainer, data, layers
 
-    if dataset == "moons":
-        tr, te = data.make_quantum_moons(seed=seed)
-        n_classes = 2
-    elif dataset == "iris":
-        tr, te = data.load_iris_dataset(seed=seed)
-        n_classes = 3
+        if dataset == "moons":
+            tr, te = data.make_quantum_moons(seed=seed)
+            n_classes = 2
+        elif dataset == "iris":
+            tr, te = data.load_iris_dataset(seed=seed)
+            n_classes = 3
+        else:
+            tr, te = data.make_parity_dataset(n_bits=qubits, seed=seed)
+            n_classes = 2
+
+        model = HybridModel(
+            classical=layers.Dense(qubits, activation="tanh"),
+            quantum=layers.QuantumLayer(qubits=qubits, circuit="variational", n_layers=2, backend=backend, seed=seed),
+            output=layers.Dense(n_classes),
+        )
+        trainer = Trainer(model=model, optimizer="adam", learning_rate=0.05, seed=seed)
+        trainer.fit(tr, val_data=te, epochs=epochs, batch_size=32, checkpoint_dir=checkpoint_dir)
+        click.echo(json.dumps(trainer.evaluate(te), indent=2))
     else:
-        tr, te = data.make_parity_dataset(n_bits=qubits, seed=seed)
-        n_classes = 2
-
-    model = HybridModel(
-        classical=layers.Dense(qubits, activation="tanh"),
-        quantum=layers.QuantumLayer(qubits=qubits, circuit="variational", n_layers=2, backend=backend, seed=seed),
-        output=layers.Dense(n_classes),
-    )
-    trainer = Trainer(model=model, optimizer="adam", learning_rate=0.05, seed=seed)
-    trainer.fit(tr, val_data=te, epochs=epochs, batch_size=32, checkpoint_dir=checkpoint_dir)
-    final = trainer.evaluate(te)
-    click.echo(json.dumps(final, indent=2))
+        _run_train_with_ui(
+            _get_session(ctx),
+            dataset=dataset,
+            epochs=epochs,
+            qubits=qubits,
+            backend=backend,
+            seed=seed,
+            checkpoint_dir=checkpoint_dir,
+        )
 
 
 @main.command()
@@ -229,14 +855,21 @@ def benchmark(output_dir: str, quick: bool) -> None:
 
 @main.command("inspect-checkpoint")
 @click.argument("path", type=click.Path(exists=True))
-def inspect_ckpt_cmd(path: str) -> None:
+@click.option("--pretty", is_flag=True, help="Render themed checkpoint verification card.")
+@click.pass_context
+def inspect_ckpt_cmd(ctx: click.Context, path: str, pretty: bool) -> None:
     """Cryptographically verify and inspect a BURG Q checkpoint file."""
-    click.echo(json.dumps(inspect_checkpoint(path), indent=2))
+    info = inspect_checkpoint(path)
+    if pretty:
+        click.echo(_render_ckpt_card(_get_session(ctx), info))
+    else:
+        click.echo(json.dumps(info, indent=2))
 
 
 @main.command("memory")
 @click.option("--json-out", is_flag=True, help="Emit output as JSON.")
-def memory_cmd(json_out: bool) -> None:
+@click.pass_context
+def memory_cmd(ctx: click.Context, json_out: bool) -> None:
     """Display Rust memory arena statistics and qubit statevector / density-matrix sizing."""
     from burgq.memory import estimate_circuit_memory_mb, get_memory_stats
 
@@ -253,17 +886,36 @@ def memory_cmd(json_out: bool) -> None:
     if json_out:
         click.echo(json.dumps({"stats": stats, "sizing": sizing}, indent=2))
     else:
-        click.echo(
-            f"BURG Q Memory Budget: {stats['max_budget_mb']:.1f} MB | "
-            f"Peak: {stats['peak_mb']:.3f} MB | "
-            f"Pool reuses: {stats['pooled_reuses']} | "
-            f"Cache: {stats['cache_entries']}/{stats['cache_capacity']} (hits={stats['cache_hits']})"
-        )
-        click.echo("Qubits | Statevector (MB) | Adjoint 4x (MB) | Density Matrix (MB)")
-        click.echo("-" * 68)
-        for r in sizing:
-            dm_s = f"{r['density_matrix_mb']:.4f}" if r["density_matrix_mb"] is not None else "trajectory"
-            click.echo(f"{r['qubits']:>6} | {r['statevector_mb']:>16.4f} | {r['adjoint_4buf_mb']:>15.4f} | {dm_s:>19}")
+        click.echo(_render_memory_card(_get_session(ctx), stats, sizing))
+
+
+@main.command("jobs")
+@click.option("--db-path", default=None, type=str, help="Custom SQLite JobLedger path.")
+@click.option("--limit", default=20, type=int, show_default=True, help="Maximum jobs to display.")
+@click.option("--cancel", "cancel_id", default=None, type=str, help="Mark a recorded job ID as CANCELLED.")
+@click.option("--json-out", is_flag=True, help="Emit output as JSON.")
+@click.pass_context
+def jobs_cmd(ctx: click.Context, db_path: str | None, limit: int, cancel_id: str | None, json_out: bool) -> None:
+    """Inspect or cancel durable cloud QPU jobs in the SQLite WAL JobLedger."""
+    from burgq.backends.ledger import JobLedger
+
+    ledger = JobLedger(db_path=db_path)
+    if cancel_id:
+        ok = ledger.mark_cancelled(cancel_id)
+        if json_out:
+            click.echo(json.dumps({"job_id": cancel_id, "cancelled": ok}, indent=2))
+            return
+        if ok:
+            click.echo(f"Marked job '{cancel_id}' as CANCELLED.")
+        else:
+            click.echo(f"Job '{cancel_id}' not found in ledger.")
+        return
+
+    jobs = ledger.list_jobs(limit=limit)
+    if json_out:
+        click.echo(json.dumps({"db_path": str(ledger.db_path), "jobs": jobs}, indent=2))
+    else:
+        click.echo(_render_jobs_card(_get_session(ctx), jobs, str(ledger.db_path)))
 
 
 if __name__ == "__main__":

@@ -1,21 +1,59 @@
 # CLI Reference
 
-BURG Q exposes the `burgq` console entry point (`python/burgq/cli.py`) with 10 subcommands covering diagnostics, compilation, memory profiling, simulation, QIR lowering, gradient verification, training, benchmarking, and checkpoint auditing.
+BURG Q exposes the interactive multi-theme **`burgq` Studio CLI** (`python/burgq/cli.py` + `python/burgq/tui.py`) with 24-bit TrueColor RGB gradients, two procedural ASCII/ANSI banner modes, 6 harmonized color schemes, matched Unicode and pure 7-bit ASCII icons, color-coded multi-wire quantum circuit diagrams, and 14 subcommands.
+
+## Global Visual Options
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--theme` | `nebula` (or `$BURG_Q_THEME`) | Color scheme: `nebula`, `republic`, `cryo`, `amber_lab`, `phosphor`, `plasma` |
+| `--art` | `auto` | Banner style: `auto`, `gemini` (3D gradient `> BURG Q`), or `network` (`HYBRID / QUANTUM / STATES` + halftone Bloch sphere) |
+| `--ascii` | `False` | Use pure 7-bit ASCII icons, borders, and banners (auto-enabled if terminal encoding cannot display Unicode) |
+| `--no-color` | `False` | Disable ANSI 24-bit color escapes (also honors `NO_COLOR` and `TERM=dumb`) |
+
+## Interactive Studio REPL (`burgq` / `burgq shell`)
+
+Running `burgq` with no subcommand (or `burgq shell`) opens the interactive Studio prompt with:
+- A 3D drop-shadow gradient wordmark (`> BURG Q`) or editorial halftone Bloch poster (`HYBRID / QUANTUM / STATES`)
+- A framed command box with placeholder text, live cursor, `Up`/`Down` history, `Tab` slash-command completion, and **`Ctrl+T`** to cycle color schemes live
+- A 3-column status bar displaying workspace path, active backend/shots, and active qubit/circuit/RAM budget
+
+### Interactive Slash Commands
+
+| Slash Command | Action |
+| --- | --- |
+| `/help` | Show categorized Studio command guide |
+| `/theme [name]` | Show gradient swatches or switch palette live |
+| `/art [gemini\|network\|both]` | Switch or preview banner ASCII artwork |
+| `/ascii [on\|off]` | Toggle pure 7-bit ASCII vs Unicode icons & borders |
+| `/use key=val ...` | Update `qubits`, `layers`, `circuit`, `backend`, `gradient`, or `shots` |
+| `/circuit [tpl] [q] [L]` | Draw color-coded multi-wire quantum circuit diagram |
+| `/simulate [shots]` | Run active circuit and display signed `[-1, +1]` expectation bars |
+| `/verify-gradients` | Compare analytical gradients vs central finite differences |
+| `/compile [mlir\|bhir\|openqasm3]` | Compile active circuit inside a framed IR panel |
+| `/qir [base\|adaptive_ri]` | Compile through Q# to QIR v1.7 LLVM IR preview panel |
+| `/train [moons\|iris\|parity] [ep]` | Train a hybrid model with loss/accuracy sparklines |
+| `/info \| /doctor \| /memory` | Show themed runtime, health, and RAM arena cards |
+| `/clear \| /quit` | Redraw welcome banner or exit cleanly |
 
 ## Command Summary
 
 | Command | Purpose |
 | --- | --- |
+| `burgq` / `burgq shell` | Launch the interactive BURG Q Studio REPL |
+| `burgq themes` | Preview all 6 color schemes with live gradient swatch bars |
+| `burgq banner [--style ...]` | Render `gemini`, `network`, or `both` pixel/dither banners |
+| `burgq circuit [--circuit] [--qubits] [--layers]` | Render a color-coded multi-wire quantum circuit diagram |
 | `burgq info` | Print framework, Python, Rust core, package, and backend provenance |
 | `burgq doctor` | Run health checks across Rust, Q#, QIR, and cloud QPU credentials |
 | `burgq memory` | Display Rust memory arena budget, pool/cache telemetry, and qubit sizing table |
 | `burgq compile` | Compile and optimize a circuit template to MLIR, BHIR JSON, or OpenQASM 3.0 |
-| `burgq simulate` | Run a circuit simulation and print expectation values and metadata JSON |
+| `burgq simulate [--pretty]` | Run a circuit simulation (raw JSON default, or `--pretty` expectation bars) |
 | `burgq qir` | Compile a circuit through Q# to authentic QIR LLVM IR |
-| `burgq verify-gradients` | Compare analytical quantum gradients against central finite differences |
-| `burgq train` | Train a hybrid classifier on `moons`, `iris`, or `parity` |
+| `burgq verify-gradients [--pretty]` | Compare analytical quantum gradients against central finite differences |
+| `burgq train [--json-out]` | Train a hybrid classifier with sparkline summary (or raw `--json-out`) |
 | `burgq benchmark` | Execute the reproducible 8-category benchmark suite |
-| `burgq inspect-checkpoint` | Cryptographically verify and inspect a `BQCKPT01` checkpoint file |
+| `burgq inspect-checkpoint [--pretty]` | Cryptographically verify and inspect a `BQCKPT01` checkpoint file |
 
 ---
 

@@ -85,10 +85,20 @@ class QuantumNaturalGradientOptimizer:
 
     @torch.no_grad()
     def _precondition_quantum_grads(self) -> None:
+        import warnings
+
         for ql in self.q_layers:
             if ql.weights.grad is None or ql._last_x_angles is None:
                 continue
-            if ql.num_weights == 0 or ql.num_qubits > 12:
+            if ql.num_weights == 0:
+                continue
+            if ql.num_qubits > 18:
+                warnings.warn(
+                    f"QNG skipped for {ql.num_qubits}-qubit layer (exceeds 18-qubit block-diagonal limit); "
+                    "falling back to Adam step.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
                 continue
             x_all = ql._last_x_angles
             if x_all.shape[0] > self.metric_samples:
@@ -96,13 +106,26 @@ class QuantumNaturalGradientOptimizer:
             else:
                 x_sub = x_all
             try:
-                f_raw = _burgq_core.run_fubini_study_metric(
-                    ql.circuit,
-                    x_sub.tolist(),
-                    ql.weights.detach().cpu().double().tolist(),
-                    True,
+                if ql.num_qubits <= 12:
+                    f_raw = _burgq_core.run_fubini_study_metric(
+                        ql.circuit,
+                        x_sub.tolist(),
+                        ql.weights.detach().cpu().double().tolist(),
+                        True,
+                    )
+                else:
+                    f_raw = _burgq_core.run_fubini_study_block_metric(
+                        ql.circuit,
+                        x_sub.tolist(),
+                        ql.weights.detach().cpu().double().tolist(),
+                        16,
+                    )
+            except Exception as exc:
+                warnings.warn(
+                    f"QNG metric evaluation failed for layer '{ql.circuit_name}': {exc}; falling back to Adam.",
+                    RuntimeWarning,
+                    stacklevel=2,
                 )
-            except Exception:
                 continue
             f_mat = torch.tensor(f_raw, dtype=torch.float64, device=ql.weights.device)
             lid = id(ql)
@@ -115,7 +138,12 @@ class QuantumNaturalGradientOptimizer:
                 g_nat = torch.linalg.solve(f_mat + self.damping * eye, g)
                 if torch.isfinite(g_nat).all():
                     ql.weights.grad.copy_(g_nat.to(dtype=ql.weights.dtype))
-            except Exception:
+            except Exception as exc:
+                warnings.warn(
+                    f"QNG linear solve failed ({exc}); keeping raw gradient for Adam step.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
                 continue
 
     def step(self) -> dict[str, Any]:

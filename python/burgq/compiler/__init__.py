@@ -49,25 +49,44 @@ def compile_circuit(
     shots: int | None = None,
     has_noise: bool = False,
     backend_name: str = "rust_simulator",
-    max_qubits: int = 24,
+    supports_torch_autograd: bool = False,
+    max_qubits: int = 26,
     optimize: bool = True,
 ) -> CompiledCircuitArtifact:
     """Validate, optionally optimize, and emit BHIR/MLIR artifacts for a circuit."""
     resolved_grad = gradient_method.lower()
     if resolved_grad == "auto":
-        if backend_name == "rust_simulator" and shots is None and not has_noise:
+        if supports_torch_autograd and shots is None:
+            resolved_grad = "backprop"
+        elif backend_name == "rust_simulator" and shots is None and not has_noise:
             resolved_grad = "adjoint"
         else:
             resolved_grad = "parameter_shift"
 
+    val_grad = "adjoint" if (resolved_grad == "backprop" and supports_torch_autograd and not has_noise) else (
+        "parameter_shift" if resolved_grad == "backprop" else resolved_grad
+    )
+    if resolved_grad == "backprop" and not supports_torch_autograd:
+        raise IncompatibleGradientError(
+            f"gradient='backprop' requires a PyTorch-native backend (torch_simulator, gpu_simulator, "
+            f"auto_device, torch_noisy_simulator, torch_mps), got '{backend_name}'."
+        )
+    if resolved_grad == "backprop" and shots is not None:
+        raise IncompatibleGradientError(
+            "gradient='backprop' requires analytic execution (shots=None). Use 'parameter_shift' or 'spsa' with shots."
+        )
+
+    # Validate against Rust compiler rules; allow PyTorch-native autograd & MPS backends up to 128q
+    val_max_qubits = max(max_qubits, 128) if "mps" in backend_name.lower() else max_qubits
+    val_backend = "rust_simulator" if (supports_torch_autograd and val_grad == "adjoint") else backend_name
     try:
         validation = dict(
             circuit.validate_for(
-                resolved_grad,
+                val_grad,
                 shots,
-                has_noise,
-                backend_name,
-                max_qubits,
+                has_noise if not supports_torch_autograd else False,
+                val_backend,
+                val_max_qubits,
             )
         )
     except ValueError as exc:
@@ -91,8 +110,8 @@ def compile_circuit(
             "optimized_depth": circuit.depth,
         }
 
-    bhir_json = opt_circuit.to_bhir_json(resolved_grad, backend_name)
-    mlir_text = opt_circuit.to_mlir(resolved_grad, backend_name)
+    bhir_json = opt_circuit.to_bhir_json(val_grad, backend_name)
+    mlir_text = opt_circuit.to_mlir(val_grad, backend_name)
 
     return CompiledCircuitArtifact(
         circuit=opt_circuit,
@@ -103,6 +122,16 @@ def compile_circuit(
         gradient_method=resolved_grad,
         backend_name=backend_name,
     )
+
+
+def export_torch_graph(
+    layer: Any,
+    example_inputs: Any,
+) -> Any:
+    """Trace a PyTorch-native QuantumLayer or hybrid model into a `torch.fx.GraphModule`."""
+    import torch.fx
+
+    return torch.fx.symbolic_trace(layer)
 
 
 def build_circuit_spec(

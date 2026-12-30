@@ -7,7 +7,7 @@ from burgq.models.baselines import (
     TransformerEncoderBlock,
 )
 from burgq.models.hybrid import HybridModel, HybridSequential
-from burgq.models.long_context import LongContextQuantumTransformer
+from burgq.models.long_context import LongContextQuantumTransformer, QuantumRecurrentCache
 from burgq.models.transformer import VALID_PLACEMENTS, HybridQuantumTransformer
 
 __all__ = [
@@ -18,6 +18,7 @@ __all__ = [
     "HybridQuantumTransformer",
     "HybridSequential",
     "LongContextQuantumTransformer",
+    "QuantumRecurrentCache",
     "TransformerEncoderBlock",
     "VALID_PLACEMENTS",
 ]

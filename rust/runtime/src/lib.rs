@@ -1,9 +1,9 @@
-use burgq_backends::simulate_expectation;
+use burgq_backends::{simulate_expectation, simulate_expectation_with_shift};
 use burgq_core::{
     derive_seed, BurgQCoreError, CircuitSpec, ExecutionMetadata, GradientMethod, NoiseConfig,
     ParamExpr,
 };
-use burgq_memory::with_scratch_buffers;
+use burgq_memory::{estimate_state_bytes, with_scratch_buffers, BudgetGuard};
 use burgq_scheduler::map_parallel;
 use burgq_tensors::StateVector;
 use num_complex::Complex64;
@@ -108,48 +108,55 @@ pub fn execute_batch_vjp(
                     "Adjoint differentiation requires shots=None and no active noise".into(),
                 ));
             }
-            let per_sample = map_parallel(batch_inputs, |bi, inputs| {
-                adjoint_vjp_single(
-                    circuit,
-                    inputs,
-                    weights,
-                    &grad_outputs[bi],
-                    compute_input_grad,
-                )
-            })?;
-            for (bi, (gw, gx)) in per_sample.into_iter().enumerate() {
-                for (dst, src) in grad_weights.iter_mut().zip(gw.iter()) {
-                    *dst += *src;
-                }
-                if let Some(ref mut all_gx) = grad_inputs {
-                    all_gx[bi] = gx;
+            for (chunk_idx, chunk) in batch_inputs.chunks(BATCH_CHUNK_SIZE).enumerate() {
+                let base_bi = chunk_idx * BATCH_CHUNK_SIZE;
+                let per_sample = map_parallel(chunk, |local_bi, inputs| {
+                    adjoint_vjp_single(
+                        circuit,
+                        inputs,
+                        weights,
+                        &grad_outputs[base_bi + local_bi],
+                        compute_input_grad,
+                    )
+                })?;
+                for (local_bi, (gw, gx)) in per_sample.into_iter().enumerate() {
+                    for (dst, src) in grad_weights.iter_mut().zip(gw.iter()) {
+                        *dst += *src;
+                    }
+                    if let Some(ref mut all_gx) = grad_inputs {
+                        all_gx[base_bi + local_bi] = gx;
+                    }
                 }
             }
             // Adjoint computes full VJP in O(1) forward + backward statevector sweep per sample
             backward_circuits = batch_inputs.len();
         }
         GradientMethod::ParameterShift => {
-            let per_sample = map_parallel(batch_inputs, |bi, inputs| {
-                parameter_shift_vjp_single(
-                    circuit,
-                    inputs,
-                    weights,
-                    &grad_outputs[bi],
-                    compute_input_grad,
-                    shots,
-                    active_noise,
-                    derive_seed(seed, 10_000 + bi as u64),
-                )
-            })?;
-            for (bi, (gw, gx, circs)) in per_sample.into_iter().enumerate() {
-                for (dst, src) in grad_weights.iter_mut().zip(gw.iter()) {
-                    *dst += *src;
+            for (chunk_idx, chunk) in batch_inputs.chunks(BATCH_CHUNK_SIZE).enumerate() {
+                let base_bi = chunk_idx * BATCH_CHUNK_SIZE;
+                let per_sample = map_parallel(chunk, |local_bi, inputs| {
+                    let bi = base_bi + local_bi;
+                    parameter_shift_vjp_single(
+                        circuit,
+                        inputs,
+                        weights,
+                        &grad_outputs[bi],
+                        compute_input_grad,
+                        shots,
+                        active_noise,
+                        derive_seed(seed, 10_000 + bi as u64),
+                    )
+                })?;
+                for (local_bi, (gw, gx, circs)) in per_sample.into_iter().enumerate() {
+                    for (dst, src) in grad_weights.iter_mut().zip(gw.iter()) {
+                        *dst += *src;
+                    }
+                    if let Some(ref mut all_gx) = grad_inputs {
+                        all_gx[base_bi + local_bi] = gx;
+                    }
+                    backward_circuits += circs * qwc_groups;
+                    total_shots += shots.unwrap_or(0) * circs * qwc_groups;
                 }
-                if let Some(ref mut all_gx) = grad_inputs {
-                    all_gx[bi] = gx;
-                }
-                backward_circuits += circs * qwc_groups;
-                total_shots += shots.unwrap_or(0) * circs * qwc_groups;
             }
         }
         GradientMethod::FiniteDiff { epsilon } => {
@@ -443,6 +450,7 @@ fn fubini_study_single(
     let dim = 1usize << circuit.num_qubits;
 
     let mut angles = Vec::with_capacity(circuit.gates.len());
+    let _guard = BudgetGuard::try_reserve(estimate_state_bytes(circuit.num_qubits, false).saturating_mul(p + 2))?;
     let mut psi = StateVector::zero(circuit.num_qubits)?;
     let mut tangents: Vec<StateVector> = (0..p)
         .map(|_| StateVector::zeros_uninitialized(circuit.num_qubits))
@@ -504,6 +512,92 @@ fn fubini_study_single(
     }
 }
 
+/// Block-diagonal Fubini-Study Quantum Geometric Tensor bounding peak tangent memory to
+/// `(max_block_size + 2) * 2^num_qubits * 16 B` per Rayon worker (works cleanly up to 18q+).
+pub fn compute_fubini_study_block_metric(
+    circuit: &CircuitSpec,
+    batch_inputs: &[Vec<f64>],
+    weights: &[f64],
+    max_block_size: usize,
+) -> Result<Vec<Vec<f64>>, BurgQCoreError> {
+    circuit.validate()?;
+    let p = circuit.num_weights;
+    if p == 0 {
+        return Ok(Vec::new());
+    }
+    if batch_inputs.is_empty() {
+        return Err(BurgQCoreError::IncompatibleConfiguration(
+            "compute_fubini_study_block_metric requires at least one input sample".into(),
+        ));
+    }
+    let bsz = max_block_size.max(1);
+    let per_sample = map_parallel(batch_inputs, |_, inputs| {
+        fubini_study_block_single(circuit, inputs, weights, bsz)
+    })?;
+    let inv_b = 1.0 / per_sample.len() as f64;
+    let mut mat = vec![vec![0.0f64; p]; p];
+    for sm in per_sample {
+        for i in 0..p {
+            for j in 0..p {
+                mat[i][j] += sm[i][j] * inv_b;
+            }
+        }
+    }
+    Ok(mat)
+}
+
+fn fubini_study_block_single(
+    circuit: &CircuitSpec,
+    inputs: &[f64],
+    weights: &[f64],
+    block_size: usize,
+) -> Result<Vec<Vec<f64>>, BurgQCoreError> {
+    circuit.validate_params(inputs, weights)?;
+    let p = circuit.num_weights;
+    let mut mat = vec![vec![0.0f64; p]; p];
+    for start in (0..p).step_by(block_size) {
+        let end = (start + block_size).min(p);
+        let k = end - start;
+        let _guard = BudgetGuard::try_reserve(estimate_state_bytes(circuit.num_qubits, false).saturating_mul(k + 2))?;
+        let mut psi = StateVector::zero(circuit.num_qubits)?;
+        let mut tangents: Vec<StateVector> = (0..k)
+            .map(|_| StateVector::zeros_uninitialized(circuit.num_qubits))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut tmp = StateVector::zeros_uninitialized(circuit.num_qubits)?;
+
+        for g in &circuit.gates {
+            let theta = match g.param {
+                Some(expr) => expr.eval(inputs, weights)?,
+                None => 0.0,
+            };
+            psi.apply_gate(g.kind, &g.qubits, theta, false);
+            for t in &mut tangents {
+                t.apply_gate(g.kind, &g.qubits, theta, false);
+            }
+            if let Some(ParamExpr::Weight { index, scale, .. }) = g.param {
+                if scale != 0.0 && index >= start && index < end {
+                    psi.apply_gate_derivative_to(g.kind, &g.qubits, &mut tmp);
+                    let s = Complex64::new(scale, 0.0);
+                    for (dst, src) in tangents[index - start].data.iter_mut().zip(tmp.data.iter()) {
+                        *dst += *src * s;
+                    }
+                }
+            }
+        }
+        let overlaps: Vec<Complex64> = tangents.iter().map(|t| psi.inner(t)).collect();
+        for i in 0..k {
+            for j in i..k {
+                let ip = tangents[i].inner(&tangents[j]);
+                let proj = overlaps[i].conj() * overlaps[j];
+                let val = (ip - proj).re;
+                mat[start + i][start + j] = val;
+                mat[start + j][start + i] = val;
+            }
+        }
+    }
+    Ok(mat)
+}
+
 /// Exact Parameter-Shift VJP supporting:
 /// - 2-term rule (+/- pi/2, coeff 1/2) for Rx, Ry, Rz, Rxx, Ryy, Rzz
 /// - 4-term generalized rule (+/- pi/2, +/- 3*pi/2) for CRx, CRy, CRz
@@ -528,14 +622,11 @@ fn parameter_shift_vjp_single(
     let c_pos_2 = -(SQRT_2 - 1.0) / (4.0 * SQRT_2);
 
     let eval_shifted = |gate_idx: usize, delta: f64, tag: u64| -> Result<f64, BurgQCoreError> {
-        let mut shifted = circuit.clone();
-        if let Some(expr) = shifted.gates[gate_idx].param {
-            shifted.gates[gate_idx].param = Some(expr.with_offset(delta));
-        }
-        let exps = simulate_expectation(
-            &shifted,
+        let exps = simulate_expectation_with_shift(
+            circuit,
             inputs,
             weights,
+            Some((gate_idx, delta)),
             shots,
             noise,
             derive_seed(seed, tag),
