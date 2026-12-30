@@ -1,0 +1,16 @@
+[package]
+name = "burgq-backends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+burgq-core.workspace = true
+burgq-memory.workspace = true
+burgq-tensors.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+serde.workspace = true

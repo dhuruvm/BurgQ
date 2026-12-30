@@ -1,0 +1,228 @@
+"""Hybrid optimization coordination with differential LR, Barren-Plateau monitoring, and QNG."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import torch
+import torch.nn as nn
+
+from burgq import _burgq_core
+from burgq.layers.quantum import QuantumLayer
+
+
+class BarrenPlateauMonitor:
+    """Tracks quantum parameter gradient norms & variance across steps to flag vanishing gradients."""
+
+    def __init__(self, threshold: float = 1e-6, window: int = 5) -> None:
+        self.threshold = float(threshold)
+        self.window = int(window)
+        self.norm_history: list[float] = []
+        self.var_history: list[float] = []
+
+    def update(self, q_params: list[torch.nn.Parameter]) -> dict[str, Any]:
+        grads = [p.grad.detach().reshape(-1).double() for p in q_params if p.grad is not None]
+        if not grads:
+            return {"norm": 0.0, "variance": 0.0, "warning": False}
+        cat = torch.cat(grads)
+        norm = float(torch.linalg.vector_norm(cat).item())
+        var = float(cat.var(unbiased=False).item()) if cat.numel() > 1 else norm * norm
+        self.norm_history.append(norm)
+        self.var_history.append(var)
+        warning = False
+        if len(self.var_history) >= self.window:
+            recent = self.var_history[-self.window :]
+            warning = all(v < self.threshold for v in recent)
+        return {"norm": norm, "variance": var, "warning": warning}
+
+
+class QuantumNaturalGradientOptimizer:
+    """Preconditions quantum circuit gradients with the damped Fubini-Study metric tensor.
+
+    Solves `(F_ema + damping * I) * g_nat = g` for each QuantumLayer using Rust's exact
+    forward-tangent Fubini-Study geometric tensor engine, while updating classical parameters
+    (including trainable input/output scaling) with Adam.
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        learning_rate: float = 0.02,
+        quantum_learning_rate: float | None = None,
+        weight_decay: float = 0.0,
+        damping: float = 0.02,
+        ema_decay: float = 0.8,
+        metric_samples: int = 16,
+        gradient_clip: float | None = 1.0,
+    ) -> None:
+        self.model = model
+        self.damping = float(damping)
+        self.ema_decay = float(ema_decay)
+        self.metric_samples = int(metric_samples)
+        self.gradient_clip = gradient_clip
+        self.q_layers = [m for m in model.modules() if isinstance(m, QuantumLayer) and m.weights.requires_grad]
+        self.quantum_params = [m.weights for m in self.q_layers]
+        q_ids = {id(p) for p in self.quantum_params}
+        self.classical_params = [
+            p for p in model.parameters() if p.requires_grad and id(p) not in q_ids
+        ]
+        q_lr = learning_rate if quantum_learning_rate is None else quantum_learning_rate
+        groups: list[dict[str, Any]] = []
+        if self.classical_params:
+            groups.append({"params": self.classical_params, "lr": learning_rate, "weight_decay": weight_decay})
+        if self.quantum_params:
+            groups.append({"params": self.quantum_params, "lr": q_lr, "weight_decay": 0.0})
+        if not groups:
+            raise ValueError("Model has no trainable parameters.")
+        self.inner = torch.optim.Adam(groups)
+        self._metric_ema: dict[int, torch.Tensor] = {}
+        self.bp_monitor = BarrenPlateauMonitor()
+
+    def zero_grad(self) -> None:
+        self.inner.zero_grad(set_to_none=True)
+
+    @torch.no_grad()
+    def _precondition_quantum_grads(self) -> None:
+        for ql in self.q_layers:
+            if ql.weights.grad is None or ql._last_x_angles is None:
+                continue
+            if ql.num_weights == 0 or ql.num_qubits > 12:
+                continue
+            x_all = ql._last_x_angles
+            if x_all.shape[0] > self.metric_samples:
+                x_sub = x_all[: self.metric_samples]
+            else:
+                x_sub = x_all
+            try:
+                f_raw = _burgq_core.run_fubini_study_metric(
+                    ql.circuit,
+                    x_sub.tolist(),
+                    ql.weights.detach().cpu().double().tolist(),
+                    True,
+                )
+            except Exception:
+                continue
+            f_mat = torch.tensor(f_raw, dtype=torch.float64, device=ql.weights.device)
+            lid = id(ql)
+            if lid in self._metric_ema:
+                f_mat = self.ema_decay * self._metric_ema[lid] + (1.0 - self.ema_decay) * f_mat
+            self._metric_ema[lid] = f_mat
+            eye = torch.eye(f_mat.shape[0], dtype=torch.float64, device=ql.weights.device)
+            g = ql.weights.grad.detach().double()
+            try:
+                g_nat = torch.linalg.solve(f_mat + self.damping * eye, g)
+                if torch.isfinite(g_nat).all():
+                    ql.weights.grad.copy_(g_nat.to(dtype=ql.weights.dtype))
+            except Exception:
+                continue
+
+    def step(self) -> dict[str, Any]:
+        c_grads = [p.grad.detach().reshape(-1).double() for p in self.classical_params if p.grad is not None]
+        c_norm = float(torch.linalg.vector_norm(torch.cat(c_grads)).item()) if c_grads else 0.0
+        bp = self.bp_monitor.update(self.quantum_params)
+
+        self._precondition_quantum_grads()
+
+        if self.gradient_clip is not None and self.gradient_clip > 0.0:
+            all_params = [p for p in self.classical_params + self.quantum_params if p.grad is not None]
+            if all_params:
+                torch.nn.utils.clip_grad_norm_(all_params, self.gradient_clip)
+
+        self.inner.step()
+        return {
+            "classical_grad_norm": c_norm if math.isfinite(c_norm) else 0.0,
+            "quantum_grad_norm": bp["norm"],
+            "quantum_grad_variance": bp["variance"],
+            "barren_plateau_warning": bp["warning"],
+        }
+
+    def state_dict(self) -> dict[str, Any]:
+        return self.inner.state_dict()
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.inner.load_state_dict(state)
+
+
+class HybridOptimizer:
+    """Wraps a PyTorch optimizer with separate parameter groups for classical and quantum weights."""
+
+    def __init__(
+        self,
+        model: nn.Module,
+        optimizer: str | torch.optim.Optimizer = "adam",
+        learning_rate: float = 0.005,
+        quantum_learning_rate: float | None = None,
+        weight_decay: float = 0.0,
+        gradient_clip: float | None = 1.0,
+    ) -> None:
+        self.model = model
+        self.gradient_clip = gradient_clip
+        self.quantum_params = [
+            m.weights for m in model.modules() if isinstance(m, QuantumLayer) and m.weights.requires_grad
+        ]
+        q_ids = {id(p) for p in self.quantum_params}
+        self.classical_params = [
+            p for p in model.parameters() if p.requires_grad and id(p) not in q_ids
+        ]
+
+        q_lr = learning_rate if quantum_learning_rate is None else quantum_learning_rate
+        if isinstance(optimizer, torch.optim.Optimizer):
+            self.inner = optimizer
+        else:
+            groups: list[dict[str, Any]] = []
+            if self.classical_params:
+                groups.append(
+                    {"params": self.classical_params, "lr": learning_rate, "weight_decay": weight_decay}
+                )
+            if self.quantum_params:
+                # Avoid decaying periodic rotation angles toward zero by default
+                groups.append({"params": self.quantum_params, "lr": q_lr, "weight_decay": 0.0})
+            if not groups:
+                raise ValueError("Model has no trainable parameters.")
+
+            opt_name = optimizer.lower()
+            if opt_name == "adam":
+                self.inner = torch.optim.Adam(groups)
+            elif opt_name == "adamw":
+                self.inner = torch.optim.AdamW(groups)
+            elif opt_name == "sgd":
+                self.inner = torch.optim.SGD(groups, momentum=0.9)
+            elif opt_name == "rmsprop":
+                self.inner = torch.optim.RMSprop(groups)
+            else:
+                raise ValueError(
+                    f"Unsupported optimizer '{optimizer}'. Expected: adam, adamw, sgd, rmsprop, qng."
+                )
+        self.bp_monitor = BarrenPlateauMonitor()
+
+    def zero_grad(self) -> None:
+        self.inner.zero_grad(set_to_none=True)
+
+    def step(self) -> dict[str, Any]:
+        c_grads = [p.grad.detach().reshape(-1).double() for p in self.classical_params if p.grad is not None]
+        c_norm = float(torch.linalg.vector_norm(torch.cat(c_grads)).item()) if c_grads else 0.0
+        bp = self.bp_monitor.update(self.quantum_params)
+
+        if self.gradient_clip is not None and self.gradient_clip > 0.0:
+            all_params = [p for p in self.classical_params + self.quantum_params if p.grad is not None]
+            if all_params:
+                torch.nn.utils.clip_grad_norm_(all_params, self.gradient_clip)
+
+        self.inner.step()
+        return {
+            "classical_grad_norm": c_norm if math.isfinite(c_norm) else 0.0,
+            "quantum_grad_norm": bp["norm"],
+            "quantum_grad_variance": bp["variance"],
+            "barren_plateau_warning": bp["warning"],
+        }
+
+    def state_dict(self) -> dict[str, Any]:
+        return self.inner.state_dict()
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.inner.load_state_dict(state)
+
+
+__all__ = ["BarrenPlateauMonitor", "HybridOptimizer", "QuantumNaturalGradientOptimizer"]

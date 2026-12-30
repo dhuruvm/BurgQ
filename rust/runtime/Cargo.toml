@@ -1,0 +1,15 @@
+[package]
+name = "burgq-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+burgq-core.workspace = true
+burgq-memory.workspace = true
+burgq-tensors.workspace = true
+burgq-backends.workspace = true
+burgq-scheduler.workspace = true
+num-complex.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true

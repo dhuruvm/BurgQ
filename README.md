@@ -1,0 +1,307 @@
+<div align="center">
+  <img src="assets/burgq-banner.svg" alt="BURG Q — Hybrid Quantum–Classical AI Training Framework" width="100%" />
+
+  <p>
+    <a href="https://github.com/dhuruvm/BurgQ/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/release-v0.2.0-38bdf8?style=flat-square" alt="Release v0.2.0" /></a>
+    <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-3776ab?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" /></a>
+    <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-10%20crates-f97316?style=flat-square&logo=rust&logoColor=white" alt="Rust 10 Crates" /></a>
+    <a href="https://learn.microsoft.com/azure/quantum/"><img src="https://img.shields.io/badge/Q%23%20%2F%20QIR-v1.7%20Base-818cf8?style=flat-square" alt="Q# and QIR v1.7" /></a>
+    <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/PyTorch-2.2%2B-ee4c2c?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch 2.2+" /></a>
+    <a href="https://github.com/dhuruvm/BurgQ/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-GitHub%20Actions-10b981?style=flat-square&logo=githubactions&logoColor=white" alt="CI" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0ea5e9?style=flat-square" alt="MIT License" /></a>
+  </p>
+
+  <p><strong>A modular, reproducible three-language framework for building, compiling, simulating, differentiating, adapting, and benchmarking hybrid quantum–classical neural networks.</strong></p>
+
+  <p>
+    <a href="docs/quickstart.md">Quickstart</a> &#x2022;
+    <a href="docs/architecture.md">Architecture</a> &#x2022;
+    <a href="docs/api_reference.md">API Reference</a> &#x2022;
+    <a href="docs/cli.md">CLI</a> &#x2022;
+    <a href="benchmarks/results/latest_report.md">Benchmarks</a> &#x2022;
+    <a href="CONTRIBUTING.md">Contributing</a>
+  </p>
+</div>
+
+---
+
+> [!IMPORTANT]
+> **Scientific Honesty Policy:** BURG Q never fakes quantum execution, training metrics, or cloud hardware support. It does not claim quantum advantage without controlled comparisons against matched classical baselines. Without user-supplied IBM Quantum or Azure Quantum credentials, live QPU execution raises `HardwareAuthenticationError`. The offline `CalibratedHardwareTwinBackend` (`hardware_twin`) explicitly reports `is_hardware=False`.
+
+## Overview
+
+**BURG Q** (`v0.2.0`) unites three complementary ecosystems behind a single PyTorch-compatible API:
+
+- **Python (`python/burgq/`)** — High-level `nn.Module` layers, hybrid & long-context Transformers, `QuantumLoRA` parameter-efficient adapters, `QuantumNaturalGradientOptimizer`, error mitigation wrappers, pure-NumPy dataset fallbacks, cloud QPU adapters, and a 10-command CLI.
+- **Rust (`rust/`, `compiler/`, `backends/`)** — A **10-crate workspace** compiled via PyO3 (`_burgq_core`) providing bounded memory arenas (`burgq-memory`), `Complex64` statevector & Kraus density-matrix simulators, BHIR/MLIR compilation & optimization passes, global unitary folding for ZNE, OpenQASM 3.0 & Q# tape lowering, Rayon parallel scheduling, reverse-mode Adjoint & Parameter-Shift VJP engines, exact forward-tangent Fubini-Study metric tensors, and SHA-256 verified checkpoints (`BQCKPT01`).
+- **Q# (`qsharp/`)** — Modern Q# gate, encoding, entangler, and Pauli measurement libraries, session-reused `ApplyGateTape` simulation, `RunQuantumMemoryCell`, and authentic `TargetProfile.Base` / `Adaptive_RI` **QIR v1.7 LLVM IR** compilation.
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart LR
+    API["Python API (HybridModel, QuantumLayer, LongContext, QuantumLoRA, Trainer)"]
+    DAG["Hybrid DAG (burgq-graph)"]
+    CMP["Compiler (burgq-compiler: BHIR, MLIR, Passes, Unitary Folding)"]
+    MEM["Memory Arena (burgq-memory: Budget, ScratchArena, Exact Cache)"]
+    RT["Rust Runtime (burgq-runtime: Adjoint, Param-Shift, SPSA, Fubini-Study)"]
+    QS["Q# Library (qsharp/: Operations, Circuits, QIR v1.7)"]
+    BK["Backends (Rust SV/Kraus, Q#, Hardware Twin, IBM, Azure)"]
+    CK["Checkpoints & Telemetry (BQCKPT01 SHA-256 + JSONL)"]
+
+    API --> DAG
+    DAG --> CMP
+    CMP --> RT
+    CMP --> QS
+    MEM --> RT
+    RT --> BK
+    QS --> BK
+    API --> CK
+    BK --> CK
+```
+
+| Layer | Directory | Key Responsibilities |
+| --- | --- | --- |
+| **Python** | `python/burgq/` | PyTorch autograd bridge, Quantum Transformers, `LongContextQuantumTransformer`, `QuantumLoRA`, `EpisodicContextStore`, `Trainer`, CLI, IBM/Azure SDK adapters |
+| **Rust (10 Crates)** | `rust/`, `compiler/`, `backends/` | `burgq-core`, `burgq-memory`, `burgq-tensors`, `burgq-graph`, `burgq-compiler`, `burgq-backends`, `burgq-scheduler`, `burgq-serialization`, `burgq-runtime`, `burgq-py` |
+| **Q#** | `qsharp/` | `Rxx/Ryy/Rzz`, `CRx/CRy/CRz`, encodings, entanglers, Pauli measurements, `ApplyGateTape`, Base/Adaptive QIR LLVM IR lowering |
+
+---
+
+## Fast Tiered Installation
+
+Use the filesystem-aware bootstrap scripts to create your virtual environment on a fast local SSD (automatically avoiding slow FAT32/exFAT/removable drives on Windows) and install packages with `uv` hardlinks:
+
+```powershell
+# Windows (PowerShell) — full local dev stack on fast NTFS SSD
+.\scripts\bootstrap.ps1
+
+# Minimal core only (PyTorch + Rust _burgq_core + pytest)
+.\scripts\bootstrap.ps1 -Profile minimal
+```
+
+```bash
+# Linux / macOS
+./scripts/bootstrap.sh all       # or: ./scripts/bootstrap.sh minimal
+```
+
+Or install only the optional dependency extras you need:
+
+| Extra | Packages Included | Purpose |
+| --- | --- | --- |
+| `pip install -e .` | `numpy`, `pyyaml`, `click`, `torch` + Rust `_burgq_core` | Core simulator, autograd, compiler, CLI (pure-NumPy dataset fallbacks) |
+| `pip install -e ".[ml]"` | `scipy`, `scikit-learn` | Iris dataset & sklearn preprocessing helpers |
+| `pip install -e ".[qsharp]"` | `qdk`, `qsharp` | Microsoft Q# simulation & QIR v1.7 compilation |
+| `pip install -e ".[qiskit]"` | `qiskit`, `qiskit-ibm-runtime`, `qiskit-qasm3-import` | IBM Quantum `EstimatorV2`, ISA transpilation, OpenQASM 3.0 validation |
+| `pip install -e ".[azure]"` | `azure-quantum` | Live Azure Quantum QPU job submission |
+| `pip install -e ".[all,dev]"` | All local extras + `pytest`, `maturin` | Full development & test suite |
+
+---
+
+## Quick Start Showcases
+
+### 1. Hybrid Classifier with Quantum Natural Gradient (`optimizer="qng"`)
+
+```python
+import burgq as bq
+
+(X_train, y_train), (X_test, y_test) = bq.data.make_quantum_moons(seed=42)
+
+model = bq.HybridModel(
+    classical=bq.layers.Dense(16, activation="tanh"),
+    quantum=bq.layers.QuantumLayer(
+        qubits=4,
+        circuit="variational",
+        init_strategy="identity_block",
+        trainable_scaling=True,
+        trainable_output_scale=True,
+    ),
+    output=bq.layers.Dense(2),
+)
+
+trainer = bq.Trainer(
+    model=model,
+    optimizer="qng",
+    learning_rate=0.04,
+    lr_scheduler="cosine",
+    memory_budget_mb=1024.0,
+    seed=42,
+)
+trainer.fit((X_train, y_train), val_data=(X_test, y_test), epochs=20)
+print(trainer.evaluate((X_test, y_test)))
+```
+
+### 2. Memory-Bounded Long-Context Quantum Transformer (`O(B·K·D)` Streaming State)
+
+```python
+import burgq as bq
+from burgq.memory import EpisodicContextStore
+from burgq.models import LongContextQuantumTransformer
+
+tr, te = bq.data.make_long_context_recall_dataset(n_samples=240, seq_len=128, vocab_size=16, seed=42)
+store = EpisodicContextStore(key_dim=16, value_dim=16, capacity=512)
+
+model = LongContextQuantumTransformer(
+    vocab_size=16,
+    d_model=16,
+    n_heads=2,
+    n_layers=1,
+    d_ff=32,
+    window_size=16,
+    num_memory_tokens=4,
+    qubits=4,
+    activation_checkpointing=True,
+    episodic_store=store,
+    seed=42,
+)
+trainer = bq.Trainer(model, optimizer="adam", learning_rate=0.03, seed=42)
+trainer.fit(tr, val_data=te, epochs=24, batch_size=32)
+```
+
+### 3. `QuantumLoRA` Parameter-Efficient Backbone Adaptation
+
+```python
+import torch.nn as nn
+import burgq as bq
+from burgq.adapters import adapter_summary, inject_quantum_lora
+
+backbone = nn.Sequential(nn.Linear(2, 32), nn.Tanh(), nn.Linear(32, 32), nn.Tanh(), nn.Linear(32, 2))
+inject_quantum_lora(backbone, target_modules=["2"], qubits=4, q_layers=1, alpha=4.0, seed=42)
+print(adapter_summary(backbone))  # 268 / 1486 trainable (18.0%)
+```
+
+### 4. ZNE + Readout Error Mitigation on `CalibratedHardwareTwinBackend`
+
+```python
+from burgq.backends import CalibratedHardwareTwinBackend
+from burgq.compiler import build_circuit_spec
+from burgq.mitigation import CompositeMitigator, ReadoutErrorMitigator, ZeroNoiseExtrapolator
+
+spec = build_circuit_spec("variational", qubits=4, n_layers=1, entangler="linear")
+mitigator = CompositeMitigator(
+    zne=ZeroNoiseExtrapolator(scale_factors=(1, 3, 5), method="richardson"),
+    readout=ReadoutErrorMitigator(readout_error=0.02),
+)
+twin = CalibratedHardwareTwinBackend(num_qubits=5, mitigator=mitigator)
+result = twin.execute_batch_forward(spec, [[0.35, -0.5, 0.7, -0.25]], [0.2 * (i + 1) for i in range(spec.num_weights)])
+```
+
+---
+
+## Verified Empirical Benchmarks (`v0.2.0`)
+
+Full report: [benchmarks/results/latest_report.md](benchmarks/results/latest_report.md) (`Python 3.13.17`, `PyTorch 2.16.0`, `qdk 1.35.0`, `Qiskit 2.6.3`, `Rust Core v0.2.0`, 24 Rayon threads).
+
+| Category | Metric | Verified Result |
+| --- | --- | --- |
+| **Cross-Backend Equivalence** | Rust vs Q# / Rust vs Qiskit / Q# vs Qiskit | `7.772e-16` / `1.110e-16` / `7.772e-16` |
+| **Gradient Accuracy** | Adjoint & Parameter-Shift max error (weight / input) | `3.800e-10` / `2.763e-10` (`gradcheck` passed) |
+| **Qubit Scaling (batch=4)** | 12q forward / Adjoint VJP; 8q Adjoint vs Param-Shift | `1.26 ms` / `4.57 ms`; `0.73 ms` vs `3.87 ms` |
+| **Memory Arena (6q)** | Cache miss → hit; peak Rust buffer (Example 5) | `0.040 ms` → `0.010 ms`; `0.0039 MB` (`0.0234 MB`, `293,664` reuses) |
+| **Long-Context Recall (CPU)** | `T=128`, `window=16` (8 seg) vs truncated classical (`last 16`) | **`1.000`** (`50.43 s`) vs `0.550` |
+| **Long-Context Latency (batch=2)** | `T=128` / `T=256` / `T=512` (linear scaling) | `64.7 ms` / `121.3 ms` / `253.1 ms` |
+| **Error Mitigation** | 3q Kraus ZNE+Readout / 4q Hardware Twin RMSE | `0.0688` → **`0.0002`** / `0.0375` → **`0.0006`** |
+| **QuantumLoRA (Moons)** | Trainable params / test accuracy (bench · Example 5) | `268/1486` (`18.0%`) / `0.900` · `0.960` |
+| **QNG vs Adam (4q Moons)** | `identity_block` + trainable scaling (honest mixed result) | Adam `0.925` vs QNG `0.875` |
+| **Shot Noise Convergence** | Mean RMSE at 64 / 256 / 1024 / 4096 shots | `0.1142` / `0.0561` / `0.0302` / `0.0134` |
+| **Hardware Readiness** | IBM `GenericBackendV2` ISA depth; QIR Base Profile compile | `10 → 19` (`6` 2Q gates); `252.8 ms` (`4820 bytes`) |
+| **Deterministic Replay** | Max loss diff across 2 independent runs (`seed=99`) | `0.000e+00` |
+
+> **Test Suite Status:** `cargo test --workspace` (**16/16** passed), `cargo clippy --workspace -- -D warnings` (**0** warnings), `pytest tests/ -v` (**43/43** passed).
+
+---
+
+## CLI Reference
+
+| Command | Description |
+| --- | --- |
+| `burgq info [--json-out]` | Display BURG Q, Python, Rust core, and backend provenance |
+| `burgq doctor [--json-out]` | Health checks across Rust core, Q#, QIR compiler, and IBM/Azure credentials |
+| `burgq memory [--json-out]` | Show memory arena budget, pool reuses, cache stats, and qubit sizing table |
+| `burgq compile [--format mlir\|bhir\|openqasm3]` | Compile and optimize a parameterized circuit template |
+| `burgq simulate [--backend ...] [--shots N]` | Execute a circuit simulation and print expectations & telemetry |
+| `burgq qir [--profile base\|adaptive_ri\|adaptive_rif]` | Compile a BURG Q circuit through Q# to authentic QIR LLVM IR |
+| `burgq verify-gradients [--gradient adjoint]` | Compare analytical gradients against central finite differences |
+| `burgq train [--dataset moons\|iris\|parity]` | Train a hybrid classifier with optional SHA-256 checkpointing |
+| `burgq benchmark [--output-dir ...] [--quick]` | Run the reproducible 8-category benchmark suite |
+| `burgq inspect-checkpoint <path>` | Cryptographically verify and inspect a `BQCKPT01` checkpoint |
+
+See [docs/cli.md](docs/cli.md) for full options and sample outputs.
+
+---
+
+## Runnable Examples
+
+| Example | Path | Demonstrates |
+| --- | --- | --- |
+| 1. Basic Quantum Circuit | [`examples/basic_quantum_circuit/run_basic_circuit.py`](examples/basic_quantum_circuit/run_basic_circuit.py) | Cross-backend execution (Rust & Q#), OpenQASM 3.0 & QIR lowering |
+| 2. Hybrid Classifier | [`examples/hybrid_classifier/train_hybrid_classifier.py`](examples/hybrid_classifier/train_hybrid_classifier.py) | End-to-end `HybridModel` training on Two Moons with telemetry |
+| 3. Data Re-uploading | [`examples/hybrid_neural_network/train_data_reuploading.py`](examples/hybrid_neural_network/train_data_reuploading.py) | Multi-layer data re-uploading & exact gradient verification |
+| 4. Transformer Study | [`examples/transformer_experiment/run_transformer_study.py`](examples/transformer_experiment/run_transformer_study.py) | Controlled ablation across all 4 Quantum Transformer placements |
+| 5. Long-Context Memory & Mitigation | [`examples/long_context_memory/run_long_context_demo.py`](examples/long_context_memory/run_long_context_demo.py) | `T=128` recall (`1.000`), `QuantumLoRA` (`0.960`), ZNE+Readout (`0.0006` RMSE) |
+
+---
+
+## Documentation
+
+| Guide | Contents |
+| --- | --- |
+| [Documentation Hub](docs/index.md) | Complete map of guides, examples, and benchmark artifacts |
+| [Quickstart Guide](docs/quickstart.md) | Fast setup, `burgq doctor`, first run, checkpoints, and examples |
+| [Architecture & IR](docs/architecture.md) | Layered system diagram, 10 Rust crates, BHIR/MLIR, long-context design |
+| [Mathematical Foundation](docs/mathematics.md) | Conventions, Adjoint, 2/4-term Parameter-Shift, Kraus noise, Fubini-Study QNG, ZNE |
+| [Backends & Hardware Adapters](docs/backends.md) | Rust, Q#, Kraus, `hardware_twin`, IBM Quantum, Azure Quantum |
+| [Training Guide & Release Criteria](docs/training.md) | Memory-bounded training, long-context memory, `QuantumLoRA`, RC-1–RC-7 |
+| [API Reference](docs/api_reference.md) | Public Python modules, classes, and constructor signatures |
+| [CLI Reference](docs/cli.md) | All 10 subcommands, flags, and output schemas |
+
+---
+
+## Repository Layout
+
+```text
+BurgQ/
+|-- .github/                    # GitHub Actions CI, issue & PR templates
+|-- assets/                     # Visual hero banner SVG
+|-- Cargo.toml                  # 10-crate Rust workspace (v0.2.0)
+|-- pyproject.toml              # Maturin + pytest + tiered optional deps + CLI
+|-- CITATION.cff                # Machine-readable academic citation (CFF 1.2.0)
+|-- CHANGELOG.md                # Release history (v0.1.0 -> v0.2.0)
+|-- CONTRIBUTING.md             # Contribution guide & scientific honesty policy
+|-- CODE_OF_CONDUCT.md          # Contributor Covenant v2.1
+|-- SECURITY.md                 # Credential & checkpoint security policy
+|-- scripts/                    # Fast NTFS-aware bootstrap.ps1 & bootstrap.sh
+|-- python/burgq/               # Public Python API, layers, models, adapters, memory, CLI
+|-- rust/                       # core, memory, tensors, graph, scheduler, serialization, runtime, bindings
+|-- compiler/                   # BHIR, MLIR emitter, optimization passes, unitary folding, lowering
+|-- backends/                   # Rust simulator, Q# aggregator, hardware validation
+|-- qsharp/                     # Operations.qs, Circuits.qs, Measurements.qs, qsharp.json (+ src/)
+|-- examples/                   # 5 executable examples
+|-- benchmarks/                 # Reproducible 8-category benchmark suite & reports
+|-- tests/                      # Rust, quantum, Python, and integration tests (43 tests)
+|-- docs/                       # Full technical documentation suite
+```
+
+---
+
+## Citation
+
+If you use BURG Q in research or engineering work, cite it via [`CITATION.cff`](CITATION.cff) or:
+
+```bibtex
+@software{burgq_2026,
+  author  = {Dhuruv M},
+  title   = {{BURG Q}: Hybrid Quantum--Classical AI Training Framework (Python, Rust, Q\#)},
+  version = {0.2.0},
+  year    = {2026},
+  url     = {https://github.com/dhuruvm/BurgQ}
+}
+```
+
+## Contributing & License
+
+Contributions are welcome — please read [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and [SECURITY.md](SECURITY.md) before opening a pull request.
+
+Released under the **MIT License** — see [LICENSE](LICENSE).

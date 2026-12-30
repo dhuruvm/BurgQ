@@ -1,0 +1,82 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "burgq"
+version = "0.2.0"
+description = "BURG Q — Hybrid Quantum-Classical AI Training Framework (Python, Rust, Q#)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [{ name = "Dhuruv M" }]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+keywords = [
+    "quantum-computing",
+    "quantum-machine-learning",
+    "hybrid-ai",
+    "long-context",
+    "qlora",
+    "qsharp",
+    "rust",
+    "pytorch",
+]
+dependencies = [
+    "numpy>=1.26",
+    "pyyaml>=6.0",
+    "click>=8.1",
+    "torch>=2.2",
+]
+
+[project.optional-dependencies]
+qsharp = ["qdk>=1.0", "qsharp>=1.0"]
+qiskit = ["qiskit>=1.2", "qiskit-ibm-runtime>=0.28", "qiskit-qasm3-import>=0.5"]
+ml = ["scipy>=1.11", "scikit-learn>=1.4"]
+azure = ["azure-quantum>=2.0"]
+all = [
+    "qdk>=1.0",
+    "qsharp>=1.0",
+    "qiskit>=1.2",
+    "qiskit-ibm-runtime>=0.28",
+    "qiskit-qasm3-import>=0.5",
+    "scipy>=1.11",
+    "scikit-learn>=1.4",
+]
+dev = ["pytest>=8.0", "maturin>=1.7,<2.0"]
+
+[project.urls]
+Homepage = "https://github.com/dhuruvm/BurgQ"
+Repository = "https://github.com/dhuruvm/BurgQ"
+Documentation = "https://github.com/dhuruvm/BurgQ/tree/main/docs"
+Issues = "https://github.com/dhuruvm/BurgQ/issues"
+Changelog = "https://github.com/dhuruvm/BurgQ/blob/main/CHANGELOG.md"
+
+[project.scripts]
+burgq = "burgq.cli:main"
+
+[tool.maturin]
+manifest-path = "rust/bindings/Cargo.toml"
+python-source = "python"
+module-name = "burgq._burgq_core"
+features = ["extension-module"]
+include = ["qsharp/**/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+    "slow: marks tests as slow",
+    "hardware: marks tests requiring live quantum hardware credentials",
+]

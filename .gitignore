@@ -1,0 +1,37 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Rust
+target/
+Cargo.lock
+
+# Generated wheels / native modules
+python/burgq/*.pyd
+python/burgq/*.so
+python/burgq/*.dylib
+python/burgq/*.pdb
+python/burgq/*.lib
+python/burgq/*.exp
+
+# Checkpoints & temp outputs
+*.bqckpt
+.tmp/
+scratch/
+
+# OS, IDE, env & logs
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.env
+.env.*
+*.log

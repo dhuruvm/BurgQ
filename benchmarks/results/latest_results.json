@@ -1,0 +1,334 @@
+{
+  "provenance": {
+    "timestamp_utc": "2026-12-30T10:02:51.216830+00:00",
+    "python_version": "3.13.17",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "processor": "Intel64 Family 6 Model 183 Stepping 1, GenuineIntel",
+    "seed": 42,
+    "packages": {
+      "numpy": "2.6.0",
+      "scipy": "1.18.1",
+      "sklearn": "1.10.0",
+      "torch": "2.16.0",
+      "qdk": "1.35.0",
+      "qiskit": "2.6.3",
+      "qiskit_ibm_runtime": "0.53.0"
+    },
+    "rust_core": {
+      "crate_version": "0.2.0",
+      "rayon_threads": 24,
+      "max_simulator_qubits": 24,
+      "max_density_matrix_qubits": 8
+    }
+  },
+  "correctness": {
+    "rust_vs_qsharp_max_abs_diff": 7.771561172376096e-16,
+    "rust_vs_qiskit_max_abs_diff": 1.1102230246251565e-16,
+    "qsharp_vs_qiskit_max_abs_diff": 7.771561172376096e-16,
+    "adjoint_grad_check": {
+      "gradient_method": "adjoint",
+      "backend": "rust_simulator",
+      "max_weight_error": 3.8003689084575853e-10,
+      "max_input_error": 2.762937517664099e-10,
+      "passed": true,
+      "tolerance": 1e-05,
+      "epsilon": 1e-06
+    },
+    "parameter_shift_grad_check": {
+      "gradient_method": "parameter_shift",
+      "backend": "rust_simulator",
+      "max_weight_error": 3.800359471561876e-10,
+      "max_input_error": 2.762937656441977e-10,
+      "passed": true,
+      "tolerance": 1e-05,
+      "epsilon": 1e-06
+    }
+  },
+  "training": {
+    "classical_mlp_small": {
+      "params": {
+        "classical_params": 42,
+        "quantum_params": 0,
+        "total_params": 42,
+        "quantum_layers": 0
+      },
+      "test_metrics": {
+        "loss": 0.10864658653736115,
+        "accuracy": 0.9818181818181818,
+        "precision": 0.9821428571428572,
+        "recall": 0.9821428571428572,
+        "macro_f1": 0.9818181818181818
+      },
+      "wall_time_s": 5.997894299973268,
+      "total_circuits": 0
+    },
+    "hybrid_moons_4q": {
+      "params": {
+        "classical_params": 70,
+        "quantum_params": 16,
+        "total_params": 86,
+        "quantum_layers": 1
+      },
+      "test_metrics": {
+        "loss": 0.0366327129304409,
+        "accuracy": 0.9818181818181818,
+        "precision": 0.9827586206896552,
+        "recall": 0.9814814814814814,
+        "macro_f1": 0.9817941079112876
+      },
+      "wall_time_s": 1.3403010999900289,
+      "total_circuits": 7700
+    },
+    "classical_mlp_matched": {
+      "params": {
+        "classical_params": 82,
+        "quantum_params": 0,
+        "total_params": 82,
+        "quantum_layers": 0
+      },
+      "test_metrics": {
+        "loss": 0.05098869279026985,
+        "accuracy": 0.9818181818181818,
+        "precision": 0.9821428571428572,
+        "recall": 0.9821428571428572,
+        "macro_f1": 0.9818181818181818
+      },
+      "wall_time_s": 0.9660355999949388,
+      "total_circuits": 0
+    }
+  },
+  "scaling": [
+    {
+      "qubits": 2,
+      "weights": 4,
+      "depth": 4,
+      "forward_batch4_ms": 0.332099967636168,
+      "adjoint_vjp_ms": 0.22250000620260835,
+      "adjoint_circuits": 4,
+      "parameter_shift_vjp_ms": 0.31179998768493533,
+      "parameter_shift_circuits": 48
+    },
+    {
+      "qubits": 4,
+      "weights": 8,
+      "depth": 6,
+      "forward_batch4_ms": 0.1485000248067081,
+      "adjoint_vjp_ms": 0.19460002658888698,
+      "adjoint_circuits": 4,
+      "parameter_shift_vjp_ms": 0.3478999715298414,
+      "parameter_shift_circuits": 96
+    },
+    {
+      "qubits": 6,
+      "weights": 12,
+      "depth": 8,
+      "forward_batch4_ms": 0.25559996720403433,
+      "adjoint_vjp_ms": 0.16499997582286596,
+      "adjoint_circuits": 4,
+      "parameter_shift_vjp_ms": 0.9918000432662666,
+      "parameter_shift_circuits": 144
+    },
+    {
+      "qubits": 8,
+      "weights": 16,
+      "depth": 10,
+      "forward_batch4_ms": 0.14869996812194586,
+      "adjoint_vjp_ms": 0.7335999980568886,
+      "adjoint_circuits": 4,
+      "parameter_shift_vjp_ms": 3.8720000302419066,
+      "parameter_shift_circuits": 192
+    },
+    {
+      "qubits": 10,
+      "weights": 20,
+      "depth": 12,
+      "forward_batch4_ms": 0.57790003484115,
+      "adjoint_vjp_ms": 1.2019999558106065,
+      "adjoint_circuits": 4,
+      "parameter_shift_vjp_ms": null,
+      "parameter_shift_circuits": null
+    },
+    {
+      "qubits": 12,
+      "weights": 24,
+      "depth": 14,
+      "forward_batch4_ms": 1.2582999770529568,
+      "adjoint_vjp_ms": 4.573300015181303,
+      "adjoint_circuits": 4,
+      "parameter_shift_vjp_ms": null,
+      "parameter_shift_circuits": null
+    }
+  ],
+  "hardware_and_noise": {
+    "shot_noise_rmse": [
+      {
+        "shots": 4096,
+        "mean_rmse": 0.013358021762384903,
+        "std_rmse": 0.0015963848223112308
+      },
+      {
+        "shots": 1024,
+        "mean_rmse": 0.03022971135032463,
+        "std_rmse": 0.005686431173569669
+      },
+      {
+        "shots": 256,
+        "mean_rmse": 0.05609814273695803,
+        "std_rmse": 0.010709468235203183
+      },
+      {
+        "shots": 64,
+        "mean_rmse": 0.11419487690930101,
+        "std_rmse": 0.01287710407226533
+      }
+    ],
+    "superconducting_noisy_rmse": 0.028504496768601135,
+    "trapped_ion_noisy_rmse": 0.006504177896489362,
+    "ibm_isa_transpilation": {
+      "original_depth": 10,
+      "isa_depth": 19,
+      "original_gates": 26,
+      "isa_gates": 45,
+      "isa_two_qubit_gates": 6
+    },
+    "qir_compilation": {
+      "compile_time_ms": 252.804699994158,
+      "llvm_ir_bytes": 4820,
+      "contains_qis_calls": true
+    }
+  },
+  "transformer_ablation": [
+    {
+      "placement": "classical_baseline",
+      "params": {
+        "classical_params": 4962,
+        "quantum_params": 0,
+        "total_params": 4962,
+        "quantum_layers": 0
+      },
+      "test_accuracy": 0.525,
+      "test_macro_f1": 0.478021978021978,
+      "test_loss": 0.712908673286438,
+      "total_circuits": 0,
+      "wall_time_s": 1.0302326999953948
+    },
+    {
+      "placement": "feature_transform",
+      "params": {
+        "classical_params": 5143,
+        "quantum_params": 8,
+        "total_params": 5151,
+        "quantum_layers": 1
+      },
+      "test_accuracy": 0.4875,
+      "test_macro_f1": 0.47762382544991244,
+      "test_loss": 0.7172098278999328,
+      "total_circuits": 44800,
+      "wall_time_s": 1.599530200008303
+    },
+    {
+      "placement": "projection_mixer",
+      "params": {
+        "classical_params": 4039,
+        "quantum_params": 8,
+        "total_params": 4047,
+        "quantum_layers": 1
+      },
+      "test_accuracy": 0.475,
+      "test_macro_f1": 0.4696969696969697,
+      "test_loss": 0.7085172891616821,
+      "total_circuits": 44800,
+      "wall_time_s": 1.5132499999599531
+    },
+    {
+      "placement": "quantum_attention",
+      "params": {
+        "classical_params": 4690,
+        "quantum_params": 14,
+        "total_params": 4704,
+        "quantum_layers": 2
+      },
+      "test_accuracy": 0.4875,
+      "test_macro_f1": 0.48677828195900485,
+      "test_loss": 0.7571143269538879,
+      "total_circuits": 179200,
+      "wall_time_s": 3.6361720000277273
+    },
+    {
+      "placement": "classification_head",
+      "params": {
+        "classical_params": 5038,
+        "quantum_params": 12,
+        "total_params": 5050,
+        "quantum_layers": 1
+      },
+      "test_accuracy": 0.5625,
+      "test_macro_f1": 0.45893719806763283,
+      "test_loss": 0.693541145324707,
+      "total_circuits": 5600,
+      "wall_time_s": 1.5028744000010192
+    }
+  ],
+  "memory_and_long_context": {
+    "cache_miss_ms": 0.039899954572319984,
+    "cache_hit_ms": 0.010000017937272787,
+    "pooled_reuses": 16,
+    "cache_hits": 1,
+    "peak_rust_mb": 0.00390625,
+    "recall_accuracy": 1.0,
+    "recall_train_time_s": 50.428779800015036,
+    "recall_circuits": 205920,
+    "seq_scaling": [
+      {
+        "seq_len": 128,
+        "forward_ms": 64.6971000242047
+      },
+      {
+        "seq_len": 256,
+        "forward_ms": 121.33220001123846
+      },
+      {
+        "seq_len": 512,
+        "forward_ms": 253.06540000019595
+      }
+    ]
+  },
+  "qng_and_qlora": {
+    "adam_test_acc": 0.925,
+    "qng_test_acc": 0.875,
+    "unmitigated_rmse": 0.06879681176361296,
+    "zne_readout_mitigated_rmse": 0.00018883598407937047,
+    "qlora_summary": {
+      "total_params": 1486,
+      "trainable_params": 268,
+      "frozen_params": 1218,
+      "trainable_pct": 18.0349932705249,
+      "lora_modules": 1,
+      "quantum_layers": 1
+    },
+    "qlora_test_acc": 0.9
+  },
+  "reproducibility": {
+    "replay_losses_run1": [
+      0.6455612460772197,
+      0.4758045732975006,
+      0.42764322956403095
+    ],
+    "replay_losses_run2": [
+      0.6455612460772197,
+      0.4758045732975006,
+      0.42764322956403095
+    ],
+    "max_abs_diff": 0.0
+  },
+  "summary": {
+    "rust_vs_qsharp_max_diff": 7.771561172376096e-16,
+    "rust_vs_qiskit_max_diff": 1.1102230246251565e-16,
+    "adjoint_grad_passed": true,
+    "long_context_recall_acc": 1.0,
+    "zne_mitigated_rmse": 0.00018883598407937047,
+    "qng_test_acc": 0.875,
+    "replay_max_diff": 0.0,
+    "qir_valid": true
+  }
+}

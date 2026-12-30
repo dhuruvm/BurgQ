@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "rust/core",
+    "rust/memory",
+    "rust/tensors",
+    "rust/graph",
+    "compiler",
+    "backends",
+    "rust/scheduler",
+    "rust/serialization",
+    "rust/runtime",
+    "rust/bindings",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+authors = ["Dhuruv M"]
+description = "BURG Q — Hybrid Quantum-Classical AI Training Framework (Python, Rust, Q#)"
+repository = "https://github.com/dhuruvm/BurgQ"
+homepage = "https://github.com/dhuruvm/BurgQ"
+
+[workspace.dependencies]
+num-complex = { version = "0.4", features = ["serde"] }
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+hex = "0.4"
+thiserror = "2.0"
+rand = "0.8"
+rand_chacha = "0.3"
+pyo3 = { version = "0.24", features = ["abi3-py311"] }
+burgq-core = { path = "rust/core" }
+burgq-memory = { path = "rust/memory" }
+burgq-tensors = { path = "rust/tensors" }
+burgq-graph = { path = "rust/graph" }
+burgq-compiler = { path = "compiler" }
+burgq-backends = { path = "backends" }
+burgq-scheduler = { path = "rust/scheduler" }
+burgq-serialization = { path = "rust/serialization" }
+burgq-runtime = { path = "rust/runtime" }

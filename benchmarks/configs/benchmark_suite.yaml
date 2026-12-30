@@ -1,0 +1,22 @@
+name: burgq_benchmark_suite
+seed: 42
+categories:
+  - correctness
+  - training
+  - scaling_performance
+  - shot_and_noise_sensitivity
+  - ibm_isa_transpilation
+  - qir_compilation
+  - quantum_transformer_ablation
+  - reproducibility
+datasets:
+  tabular: moons
+  sequence: symbolic_order_parity
+qubit_range: [2, 4, 6, 8, 10, 12]
+shots_sweep: [4096, 1024, 256, 64]
+transformer_placements:
+  - classical_baseline
+  - feature_transform
+  - projection_mixer
+  - quantum_attention
+  - classification_head

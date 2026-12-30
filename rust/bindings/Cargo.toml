@@ -1,0 +1,25 @@
+[package]
+name = "burgq-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "_burgq_core"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+burgq-core.workspace = true
+burgq-memory.workspace = true
+burgq-graph.workspace = true
+burgq-compiler.workspace = true
+burgq-backends.workspace = true
+burgq-scheduler.workspace = true
+burgq-serialization.workspace = true
+burgq-runtime.workspace = true
+pyo3.workspace = true
+serde_json.workspace = true

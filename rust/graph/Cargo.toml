@@ -1,0 +1,9 @@
+[package]
+name = "burgq-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+burgq-core.workspace = true
+serde.workspace = true
