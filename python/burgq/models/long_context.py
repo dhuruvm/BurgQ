@@ -237,11 +237,13 @@ class LongContextQuantumTransformer(nn.Module):
         tok_in: torch.Tensor,
         *,
         return_reads: bool = False,
+        use_chunkwise: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Exact Gated Delta-Rule associative binding update across a token chunk.
 
-        Binds normalized previous-token key `k_{t-1}` with current-token value `v_t`
-        (and also queries `S_t @ q_t` when `return_reads=True` for causal LM).
+        When `use_chunkwise=True`, uses the exact WY block-matrix parallel representation
+        solving `(I + strictly_lower(B K K^T))` in one batched triangular solve per chunk
+        (`VG-13`: matches sequential recurrence identically while eliminating Python loops).
         """
         bsz, seg_len, _ = tok_in.shape
         shifted_prev = torch.cat([prev_tok.unsqueeze(1), tok_in[:, :-1, :]], dim=1)  # (B, w, D)
@@ -249,11 +251,54 @@ class LongContextQuantumTransformer(nn.Module):
         v_seq = self.delta_v(tok_in)  # (B, w, D)
         beta_seq = torch.sigmoid(self.delta_write_gate(torch.cat([shifted_prev, tok_in], dim=-1)))  # (B, w, 1)
         forget = torch.sigmoid(self.delta_decay_logit)
-        reads: list[torch.Tensor] | None = [] if return_reads else None
         q_seq = F.normalize(tok_in + self.delta_q(tok_in), dim=-1, eps=1e-6) if return_reads else None
 
+        if use_chunkwise and seg_len > 1:
+            # Exact WY representation for S_t = alpha * S_{t-1} + beta_t * (v_t - alpha * S_{t-1} k_t) k_t^T
+            # Define cumulative decay weights: d_t = alpha^{t+1} (for initial state),
+            # and strictly lower matrix G[t, j] = beta_t * alpha^{t - j} * (k_t . k_j) for j < t.
+            idx = torch.arange(seg_len, device=tok_in.device, dtype=tok_in.dtype)
+            diff = idx.unsqueeze(1) - idx.unsqueeze(0)  # (w, w)
+            strictly_lower = diff > 0
+            lower_eq = diff >= 0
+
+            alpha_pow = torch.where(
+                lower_eq,
+                forget.pow(diff.clamp(min=0)),
+                torch.zeros_like(diff),
+            )  # (w, w), lower-triangular including diag
+            strict_alpha = torch.where(
+                strictly_lower,
+                forget.pow(diff.clamp(min=0)),
+                torch.zeros_like(diff),
+            )  # (w, w), strictly lower
+
+            # Base prediction from chunk-start state: (B, w, D)
+            d_init = forget.pow(idx + 1.0).view(1, seg_len, 1)  # (1, w, 1)
+            k_init = torch.bmm(k_seq, delta_state.transpose(1, 2))  # (B, w, D) = (S_0 k_t)^T
+            rhs = beta_seq * (v_seq - d_init * k_init)  # (B, w, D)
+
+            # Solve (I + M) U = rhs where M[t, j] = beta_t * alpha^{t-j} * (k_t . k_j) for j < t
+            kk = torch.bmm(k_seq, k_seq.transpose(1, 2))  # (B, w, w)
+            m_mat = beta_seq * strict_alpha.unsqueeze(0) * kk  # (B, w, w)
+            eye = torch.eye(seg_len, device=tok_in.device, dtype=tok_in.dtype).unsqueeze(0)
+            u_seq = torch.linalg.solve_triangular(eye + m_mat, rhs, upper=False, unitriangular=True)  # (B, w, D)
+
+            # Chunk-end state: S_w = alpha^w * S_0 + sum_{j=0}^{w-1} alpha^{w-1-j} * u_j k_j^T
+            tail_decay = forget.pow((seg_len - 1.0) - idx).view(1, seg_len, 1)  # (1, w, 1)
+            s_new = forget.pow(float(seg_len)) * delta_state + torch.bmm(
+                (u_seq * tail_decay).transpose(1, 2), k_seq
+            )
+            if return_reads and q_seq is not None:
+                qk = torch.bmm(q_seq, k_seq.transpose(1, 2))  # (B, w, w)
+                causal_w = alpha_pow.unsqueeze(0) * qk  # (B, w, w)
+                reads_init = d_init * torch.bmm(q_seq, delta_state.transpose(1, 2))
+                reads = reads_init + torch.bmm(causal_w, u_seq)
+                return s_new, reads
+            return s_new, None
+
+        reads_list: list[torch.Tensor] | None = [] if return_reads else None
         s = delta_state
-        # Vectorized chunk-by-chunk delta update for exact associative recall without O(T^2) memory
         for t in range(seg_len):
             kt = k_seq[:, t, :]  # (B, D)
             vt = v_seq[:, t, :]  # (B, D)
@@ -261,10 +306,10 @@ class LongContextQuantumTransformer(nn.Module):
             pred_v = torch.bmm(s, kt.unsqueeze(-1)).squeeze(-1)  # (B, D)
             err = vt - pred_v
             s = forget * s + torch.bmm((bt * err).unsqueeze(-1), kt.unsqueeze(1))
-            if reads is not None and q_seq is not None:
-                reads.append(torch.bmm(s, q_seq[:, t, :].unsqueeze(-1)).squeeze(-1))
-        if reads is not None:
-            return s, torch.stack(reads, dim=1)
+            if reads_list is not None and q_seq is not None:
+                reads_list.append(torch.bmm(s, q_seq[:, t, :].unsqueeze(-1)).squeeze(-1))
+        if reads_list is not None:
+            return s, torch.stack(reads_list, dim=1)
         return s, None
 
     def forward_step(

@@ -453,6 +453,60 @@ fn mix64(mut z: u64) -> u64 {
 
 pub const FNV1A_INIT: u64 = 0xCBF2_9CE4_8422_2325;
 
+/// Parallel GIL-free top-k cosine similarity search over L2-normalized `f32` buffers.
+///
+/// `queries`: `(n_queries, dim)` row-major, `keys`: `(n_keys, dim)` row-major.
+/// Returns `(indices, scores)` each of length `n_queries * min(top_k, n_keys)`.
+pub fn topk_cosine_f32(
+    queries: &[f32],
+    keys: &[f32],
+    n_queries: usize,
+    n_keys: usize,
+    dim: usize,
+    top_k: usize,
+) -> (Vec<u32>, Vec<f32>) {
+    use rayon::prelude::*;
+    let k = top_k.min(n_keys);
+    if n_queries == 0 || k == 0 || dim == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let per_q: Vec<(Vec<u32>, Vec<f32>)> = (0..n_queries)
+        .into_par_iter()
+        .map(|qi| {
+            let q = &queries[qi * dim..(qi + 1) * dim];
+            let mut scored: Vec<(f32, u32)> = (0..n_keys)
+                .map(|ki| {
+                    let key = &keys[ki * dim..(ki + 1) * dim];
+                    let mut dot = 0.0f32;
+                    for d in 0..dim {
+                        dot += q[d] * key[d];
+                    }
+                    (dot, ki as u32)
+                })
+                .collect();
+            if k < scored.len() {
+                scored.select_nth_unstable_by(k - 1, |a, b| {
+                    b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                scored.truncate(k);
+            }
+            scored.sort_unstable_by(|a, b| {
+                b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let idx = scored.iter().map(|&(_, i)| i).collect();
+            let sc = scored.iter().map(|&(s, _)| s).collect();
+            (idx, sc)
+        })
+        .collect();
+    let mut out_idx = Vec::with_capacity(n_queries * k);
+    let mut out_sc = Vec::with_capacity(n_queries * k);
+    for (i, s) in per_q {
+        out_idx.extend(i);
+        out_sc.extend(s);
+    }
+    (out_idx, out_sc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,5 +579,20 @@ mod tests {
         assert_eq!(c.get(&k1), None);
         assert_eq!(c.get(&k2).as_deref(), Some(&[2.0][..]));
         assert_eq!(c.get(&k3).as_deref(), Some(&[3.0][..]));
+    }
+
+    #[test]
+    fn test_topk_cosine_f32_exact() {
+        let keys = vec![
+            1.0f32, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+            0.0, 0.0, 1.0,
+            0.70710677, 0.70710677, 0.0,
+        ];
+        let q = vec![1.0f32, 0.1, 0.0];
+        let (idx, sc) = topk_cosine_f32(&q, &keys, 1, 4, 3, 2);
+        assert_eq!(idx, vec![0, 3]);
+        assert!((sc[0] - 1.0).abs() < 1e-6);
+        assert!((sc[1] - 0.777817).abs() < 1e-4);
     }
 }

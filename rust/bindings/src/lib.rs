@@ -6,6 +6,7 @@ use burgq_compiler::{
     lower_to_qsharp_tape, optimize_circuit, route_circuit_sabre, validate_compatibility,
     BarrenPlateauRisk, BhirModule,
 };
+use burgq_clifford::{simulate_clifford_expectation, MAX_CLIFFORD_QUBITS};
 use burgq_core::{
     BurgQCoreError, CircuitSpec, ExecutionMetadata, GateKind, GateOp, GradientMethod, NoiseConfig,
     Observable, ParamExpr, Pauli, PauliTerm, MAX_DENSITY_MATRIX_QUBITS, MAX_MPS_QUBITS,
@@ -14,6 +15,7 @@ use burgq_core::{
 use burgq_graph::{HybridGraph, NodeKind};
 use burgq_memory::{
     clear_expectation_cache, clear_thread_arena, memory_stats, reset_stats, set_memory_budget_bytes,
+    topk_cosine_f32,
 };
 use burgq_mps::{execute_mps_batch_forward, execute_mps_batch_vjp};
 use burgq_runtime::{
@@ -202,7 +204,7 @@ impl PyCircuitSpec {
     #[new]
     #[pyo3(signature = (name, num_qubits, num_inputs, num_weights))]
     fn new(name: String, num_qubits: usize, num_inputs: usize, num_weights: usize) -> PyResult<Self> {
-        if num_qubits == 0 || num_qubits > MAX_SIMULATOR_QUBITS {
+        if num_qubits == 0 || num_qubits > MAX_CLIFFORD_QUBITS {
             return Err(to_py_err(BurgQCoreError::InvalidQubitCount(num_qubits)));
         }
         Ok(Self {
@@ -1021,6 +1023,50 @@ fn reset_memory_stats() {
 }
 
 #[pyfunction]
+fn run_clifford_forward(
+    py: Python<'_>,
+    circuit: &PyCircuitSpec,
+) -> PyResult<(Vec<f64>, PyExecutionMetadata)> {
+    let c = circuit.inner.clone();
+    let (res, meta) = py
+        .allow_threads(|| simulate_clifford_expectation(&c))
+        .map_err(to_py_err)?;
+    Ok((res, PyExecutionMetadata { inner: meta }))
+}
+
+fn decode_f32_le(bytes: &[u8], label: &str) -> PyResult<Vec<f32>> {
+    if !bytes.len().is_multiple_of(4) {
+        return Err(PyValueError::new_err(format!(
+            "{label} byte length ({}) must be a multiple of 4",
+            bytes.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4);
+    for &arr in bytes.as_chunks::<4>().0 {
+        out.push(f32::from_le_bytes(arr));
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+fn topk_cosine_bytes(
+    py: Python<'_>,
+    queries_bytes: &[u8],
+    keys_bytes: &[u8],
+    n_queries: usize,
+    n_keys: usize,
+    dim: usize,
+    top_k: usize,
+) -> PyResult<(Vec<u32>, Vec<f32>)> {
+    let queries = decode_f32_le(queries_bytes, "queries_bytes")?;
+    let keys = decode_f32_le(keys_bytes, "keys_bytes")?;
+    if queries.len() != n_queries * dim || keys.len() != n_keys * dim {
+        return Err(PyValueError::new_err("Shape mismatch in topk_cosine_bytes"));
+    }
+    Ok(py.allow_threads(|| topk_cosine_f32(&queries, &keys, n_queries, n_keys, dim, top_k)))
+}
+
+#[pyfunction]
 fn rust_core_info<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("crate_version", env!("CARGO_PKG_VERSION"))?;
@@ -1028,6 +1074,7 @@ fn rust_core_info<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("max_simulator_qubits", MAX_SIMULATOR_QUBITS)?;
     d.set_item("max_density_matrix_qubits", MAX_DENSITY_MATRIX_QUBITS)?;
     d.set_item("max_mps_qubits", MAX_MPS_QUBITS)?;
+    d.set_item("max_clifford_qubits", MAX_CLIFFORD_QUBITS)?;
     Ok(d)
 }
 
@@ -1043,6 +1090,8 @@ fn _burgq_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_batch_vjp_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(run_mps_forward, m)?)?;
     m.add_function(wrap_pyfunction!(run_mps_vjp, m)?)?;
+    m.add_function(wrap_pyfunction!(run_clifford_forward, m)?)?;
+    m.add_function(wrap_pyfunction!(topk_cosine_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(run_jacobian, m)?)?;
     m.add_function(wrap_pyfunction!(run_fubini_study_metric, m)?)?;
     m.add_function(wrap_pyfunction!(run_fubini_study_block_metric, m)?)?;

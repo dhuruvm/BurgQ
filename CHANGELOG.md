@@ -2,6 +2,39 @@
 
 All notable changes to **BURG Q** are documented in this file. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [2.0.0] — 2026-12-30
+
+### Added
+- **Universal Packaging & PyPI Launch Infrastructure:**
+  - PEP 562 lazy attribute loading in `python/burgq/__init__.py` so bare `import burgq`, `burgq._burgq_core`, `burgq.compiler`, and `CliffordSimulatorBackend` work even in PyTorch-free environments (`VG-2`).
+  - Full `pyproject.toml` optional extras matrix (`torch`, `llm`, `hf`, `quant`, `kernels`, `dist`, `jax`, `keras`, `vision`, `export`, `serve`, `eval`, `obs`, `qsharp`, `qiskit`, `azure`, `ml`, `all`, `dev`) and tag-triggered `.github/workflows/release.yml` (9-target `abi3-py311` wheels + `sdist` + SHA-256 + PyPI OIDC Trusted Publishing).
+- **12th Rust Crate — Stabilizer Clifford Simulator (`burgq-clifford`):**
+  - Bit-packed Aaronson–Gottesman symplectic stabilizer tableau (`1..=2048` qubits, `clifford_simulator`) with exact Pauli expectation values (`H`, `S`, `Sdg`, `X`, `Y`, `Z`, `CNOT`, `CZ`, `SWAP`). Verified `<= 1e-12` parity vs `rust_simulator` on `6q` and **`8.83 ms`** on a **`1,024`-qubit** GHZ circuit.
+  - Raised `CircuitSpec` validation ceiling to `MAX_CLIFFORD_QUBITS = 2048` (`26q` SV, `12q` DM, `128q` MPS).
+- **Faster Rust `DensityMatrix` & GIL-Free Top-K Cosine Search:**
+  - Cache-friendly row-major `DensityMatrix::apply_1q_matrix` + Rayon parallelism threshold (`dim >= 1024`) lowered `8q` (`n_layers=2`) noisy DM forward from `37.60 ms` to **`31.29 ms`** (`13.0×` faster vs `v0.2.0`).
+  - Added parallel GIL-free `topk_cosine_f32` (`topk_cosine_bytes`) in `burgq-memory`, automatically used by `EpisodicContextStore.retrieve()` when `count >= 256`.
+- **Universal Zero-Pickle Export Suite (`burgq.export`):**
+  - Zero-dependency spec-compliant Hugging Face `SafeTensors` v1 (`F16`, `BF16`, `F32`, `F64`, `I64`, etc.), `PEFT` adapter bundles (`adapter_model.safetensors`, `adapter_config.json`, `burgq_quantum_adapters.json`), `GGUF v3` writer/inspector (`f32`, `f16`, block-32 `q8_0`) including native `llama.cpp` / Ollama `export_llama_gguf` (embedded GPT-2 Byte-Level BPE `tokenizer.ggml.*` arrays + NeoX-to-Llama RoPE permutation), `ONNX` hook, and unified `export_model()`.
+- **Unsloth-Class LLM Suite (`burgq.llm`):**
+  - `RMSNorm`, `RotaryEmbedding` / `apply_rotary_pos_emb`, `SwiGLUMLP`, `chunked_cross_entropy` (exact `<= 1e-5` parity vs eager `F.cross_entropy` without full `(B, T, V)` fp32 logits).
+  - Pure-PyTorch packed **4-bit NF4** (`Linear4Bit`, `>= 3×` compression) and **8-bit INT8** (`Linear8Bit`) quantization running on CUDA, Apple MPS, and CPU.
+  - `LoRALinear` (`LoRA` & `DoRA`), `QuantizedQuantumLoRALayer` (`qlora_quantum`), built-in `BurgQCausalLM` (RoPE + GQA + SwiGLU + SDPA + KV-cache `generate()`), and `FastQuantumModel` (`from_config`, `from_pretrained`, `get_peft_model`, `save_pretrained_peft`, `save_pretrained_gguf`).
+- **NeMo-Class Data Pipeline, Post-Training, Recipes, Distributed & Eval:**
+  - `burgq.data_pipeline`: `SimpleByteTokenizer`, custom from-scratch `BurgQBPETokenizer`, `format_chat_messages`, `PackedSequenceDataset`, and shard-resumable `StreamingShardLoader` (0 duplicate/dropped rows on mid-shard resume).
+  - `burgq.posttrain`: `SFTTrainer`, `DPOTrainer` (`dpo`, `simpo`, `orpo`), `GRPOTrainer` (verifiable rewards + KL regularization), and `KTOTrainer`.
+  - `burgq.recipes`: Strict Pydantic v2 `RecipeConfig`, `load_recipe`, `run_recipe`, and 4 ready-to-run YAML presets in `recipes/`.
+  - `burgq.distributed`: `DDP`, `FSDP2` (`fully_shard`), `DeepSpeed` hooks, `shard_quantum_batch`, and `AsyncCheckpointManager`.
+  - `burgq.eval`: `evaluate_perplexity`, `evaluate_quantum_diagnostics`, `evaluate_lm_harness`, and `compare_with_classical_baseline`.
+- **Long-Context v2 & Multimodal Hybrids:**
+  - Exact chunkwise parallel **WY block-matrix Gated DeltaNet** scan inside `LongContextQuantumTransformer._update_delta_memory(..., use_chunkwise=True)` (`<= 1e-4` forward AND backward parity vs sequential scan).
+  - Added `VisionQuantumHybrid` and `TimeSeriesQuantumHybrid` (`burgq.models.vision`).
+- **Multi-Framework Bridges, OpenAI Server, Observability & CLI v2:**
+  - `burgq.jax` (`JaxQuantumLayer` via `jax.custom_vjp`), `burgq.keras` (`KerasQuantumLayer` for Keras 3), `burgq.serve` (stdlib OpenAI-compatible HTTP server `/health`, `/v1/models`, `/v1/chat/completions` + `vLLM` launcher), `burgq.observability` (`MetricsRegistry` Prometheus + JSONL).
+  - Added CLI v2 commands: `burgq train --recipe <yaml> --set k=v`, `burgq dist-doctor` (`/dist-doctor`), `burgq export`, `burgq eval`, and `burgq serve`.
+- **Real From-Scratch Model Showcase & Empirical Benchmark (`Burg Mantis 46.15M`):**
+  - End-to-end training, live GPU monitoring, web-research agent, and Ollama evaluation suite under `projects/burgq_omni/` with verified training & Ollama benchmark artifacts in `results/burg_mantis_real_test/`, `benchmarks/results/burg_mantis_real_training/`, and `docs/BURG_MANTIS_REAL_TRAINING_REPORT.md` (published to Hugging Face Hub as `ObscuroStudio/Burg-Mantis-46M-GGUF`).
+
 ## [1.0.0] — 2026-12-30
 
 ### Added

@@ -482,39 +482,56 @@ impl DensityMatrix {
 
     /// Transform rho -> U rho U^dagger where U is a single-qubit 2x2 matrix acting on `q`.
     pub fn apply_1q_matrix(&mut self, q: usize, mat: Mat2) {
+        use rayon::prelude::*;
         let dim = self.dim;
         let step = 1usize << q;
         let stride = step << 1;
         let (m00, m01, m10, m11) = (mat[0][0], mat[0][1], mat[1][0], mat[1][1]);
-        // Left multiply: U * rho
-        for col in 0..dim {
-            let mut base = 0;
-            while base < dim {
-                for i in base..base + step {
-                    let j = i + step;
-                    let a = self.data[i * dim + col];
-                    let b = self.data[j * dim + col];
-                    self.data[i * dim + col] = m00 * a + m01 * b;
-                    self.data[j * dim + col] = m10 * a + m11 * b;
+        // Left multiply: U * rho (row-major cache-friendly inner loop over contiguous columns)
+        let mut base = 0;
+        while base < dim {
+            for i in base..base + step {
+                let j = i + step;
+                let (lo, hi) = self.data.split_at_mut(j * dim);
+                let row_i = &mut lo[i * dim..(i + 1) * dim];
+                let row_j = &mut hi[..dim];
+                if dim >= 1024 {
+                    row_i.par_iter_mut().zip(row_j.par_iter_mut()).for_each(|(ai, bj)| {
+                        let a = *ai;
+                        let b = *bj;
+                        *ai = m00 * a + m01 * b;
+                        *bj = m10 * a + m11 * b;
+                    });
+                } else {
+                    for col in 0..dim {
+                        let a = row_i[col];
+                        let b = row_j[col];
+                        row_i[col] = m00 * a + m01 * b;
+                        row_j[col] = m10 * a + m11 * b;
+                    }
                 }
-                base += stride;
             }
+            base += stride;
         }
-        // Right multiply: rho * U^dagger
+        // Right multiply: rho * U^dagger (embarrassingly parallel across rows)
         let (d00, d01, d10, d11) = (m00.conj(), m10.conj(), m01.conj(), m11.conj());
-        for row in 0..dim {
-            let row_off = row * dim;
-            let mut base = 0;
-            while base < dim {
-                for i in base..base + step {
+        let right_row = |row_slice: &mut [Complex64]| {
+            let mut b = 0;
+            while b < dim {
+                for i in b..b + step {
                     let j = i + step;
-                    let a = self.data[row_off + i];
-                    let b = self.data[row_off + j];
-                    self.data[row_off + i] = a * d00 + b * d10;
-                    self.data[row_off + j] = a * d01 + b * d11;
+                    let a = row_slice[i];
+                    let c = row_slice[j];
+                    row_slice[i] = a * d00 + c * d10;
+                    row_slice[j] = a * d01 + c * d11;
                 }
-                base += stride;
+                b += stride;
             }
+        };
+        if dim >= 1024 {
+            self.data.par_chunks_mut(dim).for_each(right_row);
+        } else {
+            self.data.chunks_mut(dim).for_each(right_row);
         }
     }
 
@@ -673,18 +690,30 @@ impl DensityMatrix {
 
     /// Closed-form zero-clone phase damping: off-diagonal `(b_r != b_c)` scaled by `sqrt(1 - gamma)`.
     pub fn apply_phase_damping(&mut self, q: usize, gamma: f64) {
+        use rayon::prelude::*;
         if gamma <= 0.0 {
             return;
         }
         let dim = self.dim;
         let mask = 1usize << q;
         let damp = (1.0 - gamma).sqrt();
-        for r in 0..dim {
-            let r_bit = r & mask;
-            let off = r * dim;
-            for c in 0..dim {
-                if r_bit != (c & mask) {
-                    self.data[off + c] *= damp;
+        if dim >= 1024 {
+            self.data.par_chunks_mut(dim).enumerate().for_each(|(r, row)| {
+                let r_bit = r & mask;
+                for (c, val) in row.iter_mut().enumerate() {
+                    if r_bit != (c & mask) {
+                        *val *= damp;
+                    }
+                }
+            });
+        } else {
+            for r in 0..dim {
+                let r_bit = r & mask;
+                let off = r * dim;
+                for c in 0..dim {
+                    if r_bit != (c & mask) {
+                        self.data[off + c] *= damp;
+                    }
                 }
             }
         }

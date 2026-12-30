@@ -7,4 +7,5 @@ license.workspace = true
 [dependencies]
 burgq-core.workspace = true
 num-complex.workspace = true
+rayon.workspace = true
 serde.workspace = true

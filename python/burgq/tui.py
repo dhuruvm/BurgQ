@@ -931,6 +931,7 @@ SLASH_COMMANDS = (
     "/qir",
     "/train",
     "/doctor",
+    "/dist-doctor",
     "/info",
     "/memory",
     "/jobs",

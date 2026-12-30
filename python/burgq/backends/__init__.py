@@ -21,7 +21,11 @@ from burgq.backends.ibm_hardware import (
 )
 from burgq.backends.ledger import CostBudget, JobLedger
 from burgq.backends.qsharp_backend import QSharpBackend
-from burgq.backends.simulator import NoisySimulatorBackend, RustSimulatorBackend
+from burgq.backends.simulator import (
+    CliffordSimulatorBackend,
+    NoisySimulatorBackend,
+    RustSimulatorBackend,
+)
 from burgq.backends.torch_backend import (
     RustMPSBackend,
     TorchMPSBackend,
@@ -40,6 +44,8 @@ _REGISTRY: dict[str, Callable[..., QuantumBackend]] = {
     "torch_noisy_simulator": lambda **kw: TorchNoisyBackend(**kw),
     "torch_mps": lambda **kw: TorchMPSBackend(**kw),
     "mps_simulator": lambda **kw: RustMPSBackend(**kw),
+    "clifford_simulator": lambda **kw: CliffordSimulatorBackend(**kw),
+    "clifford": lambda **kw: CliffordSimulatorBackend(**kw),
     "noisy_simulator": lambda **kw: NoisySimulatorBackend(**kw),
     "noisy_superconducting": lambda **kw: NoisySimulatorBackend.superconducting_preset(**kw),
     "noisy_trapped_ion": lambda **kw: NoisySimulatorBackend.trapped_ion_preset(**kw),
@@ -82,6 +88,7 @@ __all__ = [
     "AzureQuantumBackend",
     "BackendCapabilities",
     "CalibratedHardwareTwinBackend",
+    "CliffordSimulatorBackend",
     "CostBudget",
     "ExecutionResult",
     "HardwareAuthStatus",

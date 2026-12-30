@@ -1,0 +1,16 @@
+schema_version: 2
+recipe: long_context
+seed: 42
+
+model:
+  qubits: 4
+  adapter:
+    quantum_backend: "torch_simulator"
+    quantum_layers: 1
+
+train:
+  epochs: 12
+  batch_size: 32
+  learning_rate: 0.02
+  optimizer: "adamw"
+  device: "auto"

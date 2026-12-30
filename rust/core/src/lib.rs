@@ -9,11 +9,13 @@ pub const MAX_SIMULATOR_QUBITS: usize = 26;
 pub const MAX_DENSITY_MATRIX_QUBITS: usize = 12;
 /// Maximum qubit count supported by the Matrix Product State (MPS) simulator.
 pub const MAX_MPS_QUBITS: usize = 128;
+/// Maximum qubit count supported by the bit-packed stabilizer Clifford simulator.
+pub const MAX_CLIFFORD_QUBITS: usize = 2048;
 
 /// Unified error type for BURG Q Rust core subsystems.
 #[derive(Debug, Error, Clone, PartialEq)]
 pub enum BurgQCoreError {
-    #[error("Invalid qubit count {0}; expected 1..={max}", max = MAX_MPS_QUBITS)]
+    #[error("Invalid qubit count {0}; expected 1..={max}", max = MAX_CLIFFORD_QUBITS)]
     InvalidQubitCount(usize),
 
     #[error("Qubit index {index} out of bounds for circuit with {num_qubits} qubits")]
@@ -709,7 +711,7 @@ pub type QwcGroup = (Vec<Pauli>, Vec<(usize, usize)>);
 
 impl CircuitSpec {
     pub fn validate(&self) -> Result<(), BurgQCoreError> {
-        if self.num_qubits == 0 || self.num_qubits > MAX_MPS_QUBITS {
+        if self.num_qubits == 0 || self.num_qubits > MAX_CLIFFORD_QUBITS {
             return Err(BurgQCoreError::InvalidQubitCount(self.num_qubits));
         }
         for gate in &self.gates {

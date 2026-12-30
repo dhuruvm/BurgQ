@@ -249,3 +249,62 @@ class NoisySimulatorBackend(QuantumBackend):
             execution_time_us=meta.execution_time_us,
             backend_name=self._name,
         )
+
+
+class CliffordSimulatorBackend(QuantumBackend):
+    """Pure-Rust Aaronson-Gottesman stabilizer tableau simulator (`1..=2048` qubits).
+
+    Executes Clifford-only circuits (`H, S, Sdg, X, Y, Z, CNOT, CZ, SWAP`) in polynomial time
+    (`O(n^2)` memory, `O(n)` per gate) and rejects non-Clifford gates honestly.
+    """
+
+    def __init__(self, name: str = "clifford_simulator") -> None:
+        self._name = name
+        info = _burgq_core.rust_core_info()
+        self._caps = BackendCapabilities(
+            name=name,
+            provider="burgq_rust_clifford",
+            max_qubits=int(info.get("max_clifford_qubits", 2048)),
+            supports_statevector=False,
+            supports_shots=False,
+            supports_noise=False,
+            supports_adjoint=False,
+            supports_parameter_shift=False,
+            supports_spsa=False,
+            is_hardware=False,
+            is_noisy_simulator=False,
+            target_profile="stabilizer_tableau_2048q",
+        )
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def capabilities(self) -> BackendCapabilities:
+        return self._caps
+
+    def execute_batch_forward(
+        self,
+        circuit: _burgq_core.CircuitSpec,
+        batch_inputs: list[list[float]],
+        weights: list[float],
+        shots: int | None = None,
+        seed: int = 42,
+    ) -> ExecutionResult:
+        del weights, shots, seed
+        exps, meta = _burgq_core.run_clifford_forward(circuit)
+        n_batch = max(1, len(batch_inputs))
+        return ExecutionResult(
+            expectations=[list(exps) for _ in range(n_batch)],
+            forward_circuits=meta.forward_circuits,
+            backward_circuits=0,
+            total_shots=0,
+            circuit_depth=meta.circuit_depth,
+            two_qubit_gates=meta.two_qubit_gates,
+            execution_time_us=meta.execution_time_us,
+            backend_name=self._name,
+            is_hardware=False,
+            noise_active=False,
+            qwc_groups=meta.qwc_groups,
+        )

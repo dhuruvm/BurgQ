@@ -10,12 +10,13 @@ members = [
     "rust/scheduler",
     "rust/serialization",
     "rust/mps",
+    "rust/clifford",
     "rust/runtime",
     "rust/bindings",
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 license = "MIT"
 authors = ["Dhuruv M"]
@@ -43,4 +44,5 @@ burgq-backends = { path = "backends" }
 burgq-scheduler = { path = "rust/scheduler" }
 burgq-serialization = { path = "rust/serialization" }
 burgq-mps = { path = "rust/mps" }
+burgq-clifford = { path = "rust/clifford" }
 burgq-runtime = { path = "rust/runtime" }

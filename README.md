@@ -2,9 +2,9 @@
   <img src="assets/burgq-banner.svg" alt="BURG Q — Hybrid Quantum–Classical AI Training Framework" width="100%" />
 
   <p>
-    <a href="https://github.com/dhuruvm/BurgQ/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/release-v1.0.0-38bdf8?style=flat-square" alt="Release v1.0.0" /></a>
+    <a href="https://github.com/dhuruvm/BurgQ/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/release-v2.0.0-38bdf8?style=flat-square" alt="Release v2.0.0" /></a>
     <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-3776ab?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" /></a>
-    <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-11%20crates-f97316?style=flat-square&logo=rust&logoColor=white" alt="Rust 11 Crates" /></a>
+    <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-12%20crates-f97316?style=flat-square&logo=rust&logoColor=white" alt="Rust 12 Crates" /></a>
     <a href="https://learn.microsoft.com/azure/quantum/"><img src="https://img.shields.io/badge/Q%23%20%2F%20QIR-v1.7%20Base-818cf8?style=flat-square" alt="Q# and QIR v1.7" /></a>
     <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/PyTorch-2.2%2B-ee4c2c?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch 2.2+" /></a>
     <a href="https://github.com/dhuruvm/BurgQ/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-GitHub%20Actions-10b981?style=flat-square&logo=githubactions&logoColor=white" alt="CI" /></a>
@@ -19,6 +19,7 @@
     <a href="docs/api_reference.md">API Reference</a> &#x2022;
     <a href="docs/cli.md">CLI</a> &#x2022;
     <a href="benchmarks/results/latest_report.md">Benchmarks</a> &#x2022;
+    <a href="docs/BURG_MANTIS_REAL_TRAINING_REPORT.md">Burg Mantis 46M Report</a> &#x2022;
     <a href="CONTRIBUTING.md">Contributing</a>
   </p>
 </div>
@@ -30,10 +31,10 @@
 
 ## Overview
 
-**BURG Q** (`v1.0.0`) unites three complementary ecosystems behind a single PyTorch-compatible API — trainable natively on **GPUs (CUDA / Apple MPS)**, **CPUs**, and **real quantum hardware**:
+**BURG Q** (`v2.0.0`) is a universal hybrid quantum–classical AI training library uniting **Unsloth-class LLM fine-tuning**, **NeMo-class declarative recipes & post-training (`SFT`/`DPO`/`SimPO`/`ORPO`/`GRPO`/`KTO`)**, **multi-framework bridges (`PyTorch`, `JAX`, `Keras 3`)**, **zero-pickle universal export (`SafeTensors`, `PEFT`, `GGUF v3`, `ONNX`, `BQCKPT02`)**, and a **12-crate Rust + Q# quantum engine** (`SV <= 26q`, `DM <= 12q`, `MPS <= 128q`, `Clifford <= 2048q`):
 
-- **Python (`python/burgq/`)** — High-level `nn.Module` layers, native PyTorch GPU/CPU simulators (`torch_simulator`, `gpu_simulator`, `auto_device`, `torch_noisy_simulator`, `torch_mps`) with `gradient="backprop"`, `create_graph=True`, and `torch.compile(fullgraph=True)`, hybrid & Gated Delta-Rule long-context Transformers (`classification` & `causal_lm`), regex `QuantumLoRA`, block-diagonal QNG, `MitigatedBackendWrapper`, SQLite WAL `JobLedger` + `CostBudget`, cloud QPU adapters, and a 6-theme interactive Studio CLI.
-- **Rust (`rust/`, `compiler/`, `backends/`)** — An **11-crate workspace** compiled via PyO3 (`_burgq_core`) providing atomic RAII memory arenas (`burgq-memory`), zero-copy bytes FFI (`py.allow_threads`), `Complex64`/`Complex32` statevector (`<= 26q`), zero-clone Kraus density-matrix (`<= 12q`) & exact `T_1` Quantum-Jump trajectory simulators, pure-Rust Matrix Product State (`burgq-mps`, `<= 128q`), per-wire DAG / `SU(2)` ZYZ / native SABRE routing / symbolic OpenQASM 3.0 & parametric QIR compiler passes, Rayon scheduling, Adjoint/Param-Shift/Fubini-Study block QNG, and zero-pickle SHA-256 checkpoints (`BQCKPT02`).
+- **Python (`python/burgq/`)** — Lazy PyTorch-free core (`PEP 562`), `burgq.llm` (`FastQuantumModel`, `BurgQCausalLM`, NF4 4-bit / INT8 quantization, `LoRA`/`DoRA`/`QuantumLoRA`, `chunked_cross_entropy`), `burgq.posttrain`, `burgq.recipes` (Pydantic v2 YAML), `burgq.data_pipeline` (streaming resumable shards & packing), `burgq.distributed` (`DDP`/`FSDP2`/`DeepSpeed`), `burgq.eval`, `burgq.export`, `burgq.serve` (OpenAI-compatible HTTP + `vLLM`), `burgq.jax`, `burgq.keras`, `VisionQuantumHybrid` / `TimeSeriesQuantumHybrid`, chunkwise parallel Gated DeltaNet `LongContextQuantumTransformer`, and a 6-theme Studio CLI.
+- **Rust (`rust/`, `compiler/`, `backends/`)** — A **12-crate workspace** compiled via PyO3 (`_burgq_core` `abi3-py311`) adding **`burgq-clifford`** (`1024q` GHZ in **`8.83 ms`**), cache-friendly parallel **`DensityMatrix`** (`8q` in **`31.29 ms`**), and GIL-free parallel **`topk_cosine_f32`**.
 - **Q# (`qsharp/src/`)** — Modern Q# gate, encoding, entangler, and Pauli measurement libraries, session-reused `ApplyGateTape` simulation, `RunQuantumMemoryCell`, and authentic `TargetProfile.Base` / `Adaptive_RI` **QIR v1.7 LLVM IR** compilation.
 
 ---
@@ -65,7 +66,7 @@ flowchart LR
 | Layer | Directory | Key Responsibilities |
 | --- | --- | --- |
 | **Python** | `python/burgq/` | PyTorch autograd bridge, Quantum Transformers, `LongContextQuantumTransformer`, `QuantumLoRA`, `EpisodicContextStore`, `Trainer`, CLI, IBM/Azure SDK adapters |
-| **Rust (11 Crates)** | `rust/`, `compiler/`, `backends/` | `burgq-core`, `burgq-memory`, `burgq-tensors`, `burgq-mps`, `burgq-graph`, `burgq-compiler`, `burgq-backends`, `burgq-scheduler`, `burgq-serialization`, `burgq-runtime`, `burgq-py` |
+| **Rust (12 Crates)** | `rust/`, `compiler/`, `backends/` | `burgq-core`, `burgq-memory`, `burgq-tensors`, `burgq-mps`, `burgq-clifford`, `burgq-graph`, `burgq-compiler`, `burgq-backends`, `burgq-scheduler`, `burgq-serialization`, `burgq-runtime`, `burgq-py` |
 | **Q#** | `qsharp/` | `Rxx/Ryy/Rzz`, `CRx/CRy/CRz`, encodings, entanglers, Pauli measurements, `ApplyGateTape`, Base/Adaptive QIR LLVM IR lowering |
 
 ---
@@ -265,7 +266,8 @@ See [docs/cli.md](docs/cli.md) for full options and sample outputs.
 | [Training Guide & Release Criteria](docs/training.md) | Memory-bounded training, long-context memory, `QuantumLoRA`, RC-1–RC-7 |
 | [API Reference](docs/api_reference.md) | Public Python modules, classes, and constructor signatures |
 | [CLI Reference](docs/cli.md) | Interactive Studio REPL, 6 themes, flags, and output schemas |
-| [v1.0 Production Build Spec](docs/BURG_Q_v1_Production_Build_Spec.md) | Forensic audit of `v0.2.0` (18 verified findings) & `v1.0.0 LTS` build blueprint |
+| [v1.0 Production Build Spec](docs/BURG_Q_v1_Production_Build_Spec.md) | Forensic audit of `v0.2.0` (18 verified findings) & `v1.0.0` verification record |
+| [v2.0 Universal Library Launch Spec](docs/BURG_Q_v2_Universal_Library_Spec.md) | Full `pip install burgq` blueprint: Unsloth-class LLMs, NeMo-class recipes/RL/FSDP2, JAX/Keras 3/ONNX/GGUF/vLLM, `burgq-gpu`, `burgq-clifford` |
 
 ---
 
@@ -304,7 +306,7 @@ If you use BURG Q in research or engineering work, cite it via [`CITATION.cff`](
 @software{burgq_2026,
   author  = {Dhuruv M},
   title   = {{BURG Q}: Hybrid Quantum--Classical AI Training Framework (Python, Rust, Q\#)},
-  version = {1.0.0},
+  version = {2.0.0},
   year    = {2026},
   url     = {https://github.com/dhuruvm/BurgQ}
 }

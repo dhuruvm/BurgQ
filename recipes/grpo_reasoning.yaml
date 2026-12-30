@@ -1,0 +1,25 @@
+schema_version: 2
+recipe: grpo
+seed: 42
+
+model:
+  name_or_path: "burgq_tiny_lm"
+  hidden_size: 64
+  intermediate_size: 128
+  num_hidden_layers: 2
+  num_attention_heads: 4
+  num_key_value_heads: 2
+  max_seq_length: 128
+  load_in_4bit: false
+  adapter:
+    mode: "lora"
+    target_modules: ".*(q_proj|v_proj)$"
+    r: 8
+    lora_alpha: 16.0
+
+train:
+  epochs: 2
+  batch_size: 4
+  learning_rate: 0.0005
+  optimizer: "adamw"
+  device: "auto"

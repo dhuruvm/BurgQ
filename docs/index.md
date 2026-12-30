@@ -1,19 +1,21 @@
 # BURG Q Documentation Hub
 
-Welcome to the official documentation for **BURG Q v0.2.0** — a modular, reproducible hybrid quantum–classical AI training framework built with **Python**, **Rust** (10 crates), and **Q# / QIR v1.7**.
+Welcome to the official documentation for **BURG Q v2.0.0** — a universal hybrid quantum–classical AI training library built with **Python**, **Rust** (12 crates), and **Q# / QIR v1.7**.
 
 ## Core Guides
 
 | Document | Description |
 | --- | --- |
 | [Quickstart Guide](quickstart.md) | Prerequisites, fast NTFS/SSD setup, `burgq doctor`, first training run, checkpoints, and running all 5 examples |
-| [Architecture & IR](architecture.md) | Layered system diagram, 10 Rust crates, BHIR/MLIR dialect, and long-context memory architecture |
+| [Architecture & IR](architecture.md) | Layered system diagram, 11 Rust crates, BHIR/MLIR dialect, and long-context memory architecture |
 | [Mathematical Foundation](mathematics.md) | Little-endian conventions, Adjoint VJP, 2/4-term Parameter-Shift, Kraus channels, Fubini-Study QNG, unitary folding ZNE |
-| [Backends & Hardware Adapters](backends.md) | `rust_simulator`, `noisy_*`, `hardware_twin`, `qsharp`, `ibm_quantum`, `azure_quantum`, and honest credential limits |
-| [Training Guide & Release Criteria](training.md) | Memory-bounded training, long-context streaming memory, `QuantumLoRA`, QNG vs Adam, and Release Criteria (`RC-1`–`RC-7`) |
+| [Backends & Hardware Adapters](backends.md) | `torch_simulator`, `mps_simulator`, `rust_simulator`, `noisy_*`, `hardware_twin`, `qsharp`, `ibm_quantum`, `azure_quantum` |
+| [Training Guide & Release Criteria](training.md) | Native GPU/CPU training, memory-bounded training, long-context memory, `QuantumLoRA`, QNG vs Adam, and Release Criteria |
 | [API Reference](api_reference.md) | Public Python modules, classes, and constructor signatures |
-| [CLI Reference](cli.md) | Complete reference for all 14 `burgq` CLI commands, interactive Studio REPL, themes, and flags |
-| [v1.0 Production Build & Forensic Spec](BURG_Q_v1_Production_Build_Spec.md) | Complete forensic audit of `v0.2.0` (18 verified findings) and `v1.0.0 LTS` production build blueprint (`M1`–`M6`, `RG-1`–`RG-12`) |
+| [CLI Reference](cli.md) | Complete reference for all `burgq` CLI commands, interactive Studio REPL, themes, and flags |
+| [v1.0 Production Build & Forensic Spec](BURG_Q_v1_Production_Build_Spec.md) | Forensic audit of `v0.2.0` (18 verified findings), `v1.0.0` blueprint, and Section 7 verification record |
+| [v2.0 Universal Library Launch Spec](BURG_Q_v2_Universal_Library_Spec.md) | Full `pip install burgq` launch plan: Unsloth-class LLMs, NeMo-class recipes/RL/FSDP2, JAX/Keras 3/ONNX/GGUF/vLLM, `burgq-gpu`, `burgq-clifford` |
+| [Burg Mantis (46.15M) Real Training & Ollama Report](BURG_MANTIS_REAL_TRAINING_REPORT.md) | End-to-end from-scratch `46.15M` LLM pretraining + SFT on 13 HF datasets (`90.11M` tokens, RTX 5050 `33.3k tok/s`), native Ollama `GGUF v3 (Q8_0)` export (`1,319 tok/s`), and live 12-turn evaluation |
 
 ## Examples & Empirical Evidence
 
@@ -25,6 +27,7 @@ Welcome to the official documentation for **BURG Q v0.2.0** — a modular, repro
   5. [`examples/long_context_memory/run_long_context_demo.py`](../examples/long_context_memory/run_long_context_demo.py) — Long-context recall (`T=128`), `QuantumLoRA`, and error-mitigated hardware twin
 - **Latest Verified Benchmark Report:** [`benchmarks/results/latest_report.md`](../benchmarks/results/latest_report.md)
 - **Machine-Readable Benchmark JSON:** [`benchmarks/results/latest_results.json`](../benchmarks/results/latest_results.json)
+- **Real From-Scratch LLM Training & Ollama GGUF Test Suite (`Burg Mantis 46.15M`):** [`results/burg_mantis_real_test/`](../results/burg_mantis_real_test/README.md) & [`benchmarks/results/burg_mantis_real_training/`](../benchmarks/results/burg_mantis_real_training/README.md)
 
 ## Community & Project Governance
 

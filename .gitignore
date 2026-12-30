@@ -26,6 +26,9 @@ python/burgq/*.exp
 *.bqckpt
 .tmp/
 scratch/
+.venv-cuda/
+.cache/
+runs/
 
 # OS, IDE, env & logs
 .DS_Store

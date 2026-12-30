@@ -79,12 +79,13 @@ def _build_all_20_gates_circuit() -> _burgq_core.CircuitSpec:
 
 
 def test_v1_version_and_core_limits() -> None:
-    assert bq.__version__ == "1.0.0"
+    assert bq.__version__ == "2.0.0"
     info = _burgq_core.rust_core_info()
-    assert info["crate_version"] == "1.0.0"
+    assert info["crate_version"] == "2.0.0"
     assert int(info["max_simulator_qubits"]) == 26
     assert int(info["max_density_matrix_qubits"]) == 12
     assert int(info["max_mps_qubits"]) == 128
+    assert int(info["max_clifford_qubits"]) == 2048
 
 
 def test_rg2_zero_pickle_bqckpt02_and_lora_adapter(tmp_path: Path) -> None:

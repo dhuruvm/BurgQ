@@ -1,0 +1,129 @@
+{
+  "model_name": "Burg Mantis",
+  "model_id": "Burg-Mantis-46M",
+  "framework": "BURG Q v2.0.0",
+  "trained_from_scratch": true,
+  "base_model": null,
+  "parameters": 46150144,
+  "architecture": {
+    "class": "BurgQCausalLM",
+    "vocab_size": 16384,
+    "tokenizer": "Custom Byte-Level BPE (trained from scratch in 7.0s)",
+    "hidden_size": 512,
+    "intermediate_size": 1536,
+    "num_hidden_layers": 12,
+    "num_attention_heads": 8,
+    "num_key_value_heads": 4,
+    "max_position_embeddings": 1024,
+    "activation": "SwiGLU",
+    "norm": "RMSNorm (eps=1e-6)",
+    "positional_encoding": "RoPE (theta=10000.0)",
+    "tie_word_embeddings": true,
+    "gradient_checkpointing": true,
+    "chunked_cross_entropy": 256
+  },
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 5050 Laptop GPU (8151 MiB VRAM, CUDA 13.3, Driver 610.91)",
+    "cpu": "Intel Core i7-14650HX (16C / 24T)",
+    "precision": "CUDA bfloat16 autocast + TF32 + Fused AdamW",
+    "training_vram_mib": 1492,
+    "ollama_inference_vram_mib": 319,
+    "sustained_training_tok_per_sec": 33341,
+    "peak_ollama_decode_tok_per_sec": 1319.4,
+    "mean_ollama_chat_tok_per_sec": 871.5
+  },
+  "training_run": {
+    "total_steps": 5500,
+    "stage1_pretrain_steps": 4000,
+    "stage2_sft_steps": 1500,
+    "tokens_per_step": 16384,
+    "total_tokens_trained": 90112000,
+    "wall_clock_minutes": 62.8,
+    "initial_train_loss": 9.7963,
+    "initial_train_ppl": 17967.7,
+    "stage1_final_val_loss": 2.0086,
+    "stage1_final_val_ppl": 7.45,
+    "stage1_min_train_loss": 1.9412,
+    "stage2_min_sft_loss": 1.6015,
+    "stage2_final_sft_loss": 1.8305
+  },
+  "datasets": {
+    "created_at": 1798639446.8090928,
+    "elapsed_sec": 8.62,
+    "vocab_size": 16384,
+    "scale": 1.0,
+    "counts": {
+      "pretrain": 35300,
+      "sft": 32990,
+      "val": 1200
+    },
+    "chars": {
+      "pretrain": 72334518,
+      "sft": 95571032,
+      "val": 3766009
+    },
+    "pretrain_domains": {
+      "english": 10258,
+      "hindi": 8300,
+      "hinglish": 9130,
+      "coding": 3019,
+      "maths": 2968,
+      "web_tools": 1625
+    },
+    "sft_domains": {
+      "maths": 7000,
+      "english": 6500,
+      "coding": 7000,
+      "hinglish": 8500,
+      "web_tools": 3990
+    },
+    "val_domains": {
+      "hindi": 200,
+      "web_tools": 200,
+      "coding": 200,
+      "english": 200,
+      "maths": 200,
+      "hinglish": 200
+    },
+    "sources": {
+      "fineweb-edu": 7367,
+      "pt_mix:smoltalk": 2891,
+      "wikipedia-hi": 3418,
+      "sangraha-hin": 4882,
+      "sangraha-hin-latn": 5386,
+      "pt_mix:bhabha-hinglish-chat": 1968,
+      "pt_mix:hinglish-everyday-1m": 1776,
+      "pt_mix:python-code-18k": 1500,
+      "pt_mix:evol-code-80k": 1519,
+      "pt_mix:metamathqa": 1498,
+      "pt_mix:gsm8k": 1470,
+      "pt_mix:hermes-func-calling": 773,
+      "pt_mix:multi-hop-websearch": 852,
+      "gsm8k": 3500,
+      "smoltalk": 6500,
+      "python-code-18k": 3500,
+      "evol-code-80k": 3500,
+      "metamathqa": 3500,
+      "hinglish-everyday-1m": 4000,
+      "multi-hop-websearch": 2097,
+      "bhabha-hinglish-chat": 4500,
+      "hermes-func-calling": 1893
+    }
+  },
+  "exports": {
+    "safetensors_mb": 208.06,
+    "gguf_q8_0_mb": 55.9,
+    "gguf_version": 3,
+    "gguf_tensor_count": 111,
+    "ollama_compatible": true
+  },
+  "ollama_evaluation_summary": {
+    "num_prompts": 12,
+    "total_generated_tokens": 1169,
+    "mean_eval_tok_per_sec": 871.5,
+    "peak_eval_tok_per_sec": 1097.1,
+    "mean_ttft_ms": 705.13,
+    "prime_code_execution_passed": true,
+    "speed_math_exact_60": false
+  }
+}

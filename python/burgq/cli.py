@@ -518,6 +518,9 @@ def _handle_slash_command(session: StudioSession, raw: str) -> bool:
         elif cmd == "/doctor":
             all_ok, checks = _collect_doctor_checks()
             click.echo(_render_doctor_card(session, all_ok, checks))
+        elif cmd == "/dist-doctor":
+            info = _collect_dist_doctor()
+            click.echo(json.dumps(info, indent=2))
         elif cmd == "/memory":
             from burgq.memory import estimate_circuit_memory_mb, get_memory_stats
 
@@ -780,6 +783,8 @@ def verify_gradients_cmd(
 
 
 @main.command()
+@click.option("--recipe", default=None, type=click.Path(exists=True), help="Run a declarative YAML recipe.")
+@click.option("--set", "overrides", multiple=True, help="Override recipe key=value (repeatable).")
 @click.option("--dataset", default="moons", type=click.Choice(["moons", "iris", "parity"]), show_default=True)
 @click.option("--epochs", default=15, type=int, show_default=True)
 @click.option("--qubits", default=4, type=int, show_default=True)
@@ -790,6 +795,8 @@ def verify_gradients_cmd(
 @click.pass_context
 def train(
     ctx: click.Context,
+    recipe: str | None,
+    overrides: tuple[str, ...],
     dataset: str,
     epochs: int,
     qubits: int,
@@ -798,7 +805,13 @@ def train(
     checkpoint_dir: str | None,
     json_out: bool,
 ) -> None:
-    """Train a hybrid classifier on a benchmark dataset."""
+    """Train a hybrid classifier or execute a declarative YAML v2.0 recipe."""
+    if recipe is not None:
+        from burgq.recipes import run_recipe
+
+        result = run_recipe(recipe, overrides=overrides)
+        click.echo(json.dumps(result, indent=2))
+        return
     if json_out:
         from burgq import HybridModel, Trainer, data, layers
 
@@ -916,6 +929,122 @@ def jobs_cmd(ctx: click.Context, db_path: str | None, limit: int, cancel_id: str
         click.echo(json.dumps({"db_path": str(ledger.db_path), "jobs": jobs}, indent=2))
     else:
         click.echo(_render_jobs_card(_get_session(ctx), jobs, str(ledger.db_path)))
+
+
+def _collect_dist_doctor() -> dict[str, Any]:
+    import importlib.util
+
+    def _has(mod: str) -> bool:
+        return importlib.util.find_spec(mod) is not None
+
+    torch_info: dict[str, Any] = {"installed": _has("torch"), "cuda": False, "mps": False}
+    if torch_info["installed"]:
+        import torch
+
+        torch_info["version"] = torch.__version__
+        torch_info["cuda"] = bool(torch.cuda.is_available())
+        torch_info["mps"] = bool(hasattr(torch.backends, "mps") and torch.backends.mps.is_available())
+        torch_info["nccl"] = bool(torch.distributed.is_available() and torch.distributed.is_nccl_available())
+    from burgq import _burgq_core
+
+    return {
+        "rust_core": dict(_burgq_core.rust_core_info()),
+        "torch": torch_info,
+        "extras": {
+            "transformers": _has("transformers"),
+            "datasets": _has("datasets"),
+            "peft": _has("peft"),
+            "bitsandbytes": _has("bitsandbytes"),
+            "torchao": _has("torchao"),
+            "triton": _has("triton"),
+            "deepspeed": _has("deepspeed"),
+            "jax": _has("jax"),
+            "flax": _has("flax"),
+            "keras": _has("keras"),
+            "timm": _has("timm"),
+            "onnx": _has("onnx"),
+            "vllm": _has("vllm"),
+            "lm_eval": _has("lm_eval"),
+            "qdk": _has("qdk"),
+            "qiskit": _has("qiskit"),
+        },
+    }
+
+
+@main.command("dist-doctor")
+@click.option("--json-out", is_flag=True, help="Emit diagnostics as JSON.")
+def dist_doctor_cmd(json_out: bool) -> None:
+    """Inspect GPU, distributed, multi-framework, LLM, and quantum optional extras."""
+    del json_out
+    click.echo(json.dumps(_collect_dist_doctor(), indent=2))
+
+
+@main.command("export")
+@click.option("--format", "fmt", default="safetensors", show_default=True)
+@click.option("--output", "output_path", required=True, type=click.Path())
+@click.option("--qubits", default=2, type=int, show_default=True)
+@click.option("--layers", default=1, type=int, show_default=True)
+def export_cmd(fmt: str, output_path: str, qubits: int, layers: int) -> None:
+    """Export a demo/checkpoint model or quantum circuit to SafeTensors, PEFT, GGUF, MLIR, OpenQASM 3, or QIR."""
+    from burgq.export import export_model
+    from burgq.layers import QuantumLayer
+
+    ql = QuantumLayer(qubits=qubits, circuit="variational", n_layers=layers, backend="rust_simulator")
+    out = export_model(ql, output_path, format=fmt)
+    click.echo(json.dumps({"format": fmt, "output": str(out), "exists": out.exists()}, indent=2))
+
+
+@main.command("eval")
+@click.option("--suite", default="quantum_diagnostics", show_default=True)
+@click.option("--qubits", default=4, type=int, show_default=True)
+def eval_cmd(suite: str, qubits: int) -> None:
+    """Run quick BURG Q v2.0 evaluation diagnostics (quantum_diagnostics, perplexity)."""
+    from burgq import HybridModel, layers
+    from burgq.eval import evaluate_quantum_diagnostics
+
+    if suite == "quantum_diagnostics":
+        model = HybridModel(
+            classical=layers.Dense(qubits, in_features=2, activation="tanh"),
+            quantum=layers.QuantumLayer(qubits=qubits, circuit="variational", n_layers=2, backend="rust_simulator"),
+            output=layers.Dense(2, in_features=qubits),
+        )
+        click.echo(json.dumps(evaluate_quantum_diagnostics(model), indent=2))
+        return
+    if suite == "perplexity":
+        from burgq.data_pipeline import PackedSequenceDataset, SimpleByteTokenizer
+        from burgq.eval import evaluate_perplexity
+        from burgq.llm import BurgQLMConfig, FastQuantumModel
+        from torch.utils.data import DataLoader
+
+        tok = SimpleByteTokenizer()
+        lm = FastQuantumModel.from_config(BurgQLMConfig(vocab_size=tok.vocab_size, hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1), device="cpu")
+        ds = PackedSequenceDataset([{"prompt": "hi", "response": "hello world"}] * 4, tok, max_seq_length=32)
+        click.echo(json.dumps(evaluate_perplexity(lm, DataLoader(ds, batch_size=2)), indent=2))
+        return
+    raise click.ClickException(f"Unknown suite '{suite}'. Supported: quantum_diagnostics, perplexity.")
+
+
+@main.command("serve")
+@click.option("--host", default="127.0.0.1", show_default=True)
+@click.option("--port", default=8000, type=int, show_default=True)
+@click.option("--model-dir", default=None, type=click.Path(exists=True))
+def serve_cmd(host: str, port: int, model_dir: str | None) -> None:
+    """Start an OpenAI-compatible local HTTP server (`/health`, `/v1/models`, `/v1/chat/completions`)."""
+    from burgq.data_pipeline import SimpleByteTokenizer
+    from burgq.llm import BurgQLMConfig, FastQuantumModel
+    from burgq.serve import create_openai_server
+
+    if model_dir:
+        model, tok = FastQuantumModel.from_pretrained(model_dir, device="auto")
+    else:
+        tok = SimpleByteTokenizer()
+        model = FastQuantumModel.from_config(
+            BurgQLMConfig(vocab_size=tok.vocab_size, hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1),
+            device="auto",
+        )
+    server, url = create_openai_server(model, tok, host=host, port=port)
+    click.echo(f"BURG Q OpenAI-compatible server listening at {url}")
+    server.serve_forever()
 
 
 if __name__ == "__main__":

@@ -129,11 +129,33 @@ class EpisodicContextStore:
 
         q_norm = torch.nn.functional.normalize(q_2d.float(), dim=-1, eps=1e-8)
         with torch.no_grad():
-            q_cpu = q_norm.detach().cpu()
-            mem_k_cpu = self.keys[: self.count]
-            sims_cpu = torch.matmul(q_cpu, mem_k_cpu.t())  # (B, count) on CPU
+            q_cpu = q_norm.detach().cpu().contiguous()
+            mem_k_cpu = self.keys[: self.count].contiguous()
             k = min(int(top_k), self.count)
-            _, top_idx_cpu = torch.topk(sims_cpu, k=k, dim=-1)
+            # Use GIL-free parallel Rust top-k cosine search for larger CPU memory banks
+            if self.count >= 256:
+                try:
+                    from burgq import _burgq_core
+
+                    if hasattr(_burgq_core, "topk_cosine_bytes"):
+                        idx_flat, _ = _burgq_core.topk_cosine_bytes(
+                            q_cpu.numpy().tobytes(),
+                            mem_k_cpu.numpy().tobytes(),
+                            int(bsz),
+                            int(self.count),
+                            int(self.key_dim),
+                            int(k),
+                        )
+                        top_idx_cpu = torch.tensor(idx_flat, dtype=torch.long).reshape(bsz, k)
+                    else:
+                        sims_cpu = torch.matmul(q_cpu, mem_k_cpu.t())
+                        _, top_idx_cpu = torch.topk(sims_cpu, k=k, dim=-1)
+                except Exception:
+                    sims_cpu = torch.matmul(q_cpu, mem_k_cpu.t())
+                    _, top_idx_cpu = torch.topk(sims_cpu, k=k, dim=-1)
+            else:
+                sims_cpu = torch.matmul(q_cpu, mem_k_cpu.t())  # (B, count) on CPU
+                _, top_idx_cpu = torch.topk(sims_cpu, k=k, dim=-1)
             gathered_k_cpu = mem_k_cpu[top_idx_cpu]  # (B, k, key_dim)
             gathered_v_cpu = self.values[: self.count][top_idx_cpu]  # (B, k, value_dim)
 

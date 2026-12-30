@@ -1,0 +1,288 @@
+{
+  "timestamp": "2026-12-30T20:58:16+0530",
+  "model_name": "Burg Mantis",
+  "ollama_tag": "burg-mantis:latest",
+  "ollama_version": "0.40.25",
+  "gguf_path": "F:\\BurgMantis\\checkpoints\\final\\burg-mantis-46m-q8_0.gguf",
+  "architecture": "BurgQCausalLM -> llama GGUF v3 Q8_0 (46.15M params, 12L, 512d, GQA 8/4, 16384 BPE, from scratch)",
+  "hardware": {
+    "name": "NVIDIA GeForce RTX 5050 Laptop GPU",
+    "temp_c": 38.0,
+    "power_w": 2.8,
+    "vram_used_mib": 319.0,
+    "vram_total_mib": 8151.0,
+    "util_pct": 0.0
+  },
+  "ollama_ps": "NAME                  ID              SIZE     PROCESSOR    CONTEXT    RUNNER      UNTIL              \nburg-mantis:latest    db22b16c2005    69 MB    100% GPU     1024       llamacpp    4 minutes from now    \nburg-mantis:latest    519fdf115386    69 MB    100% GPU     1024       llamacpp    4 seconds from now",
+  "aggregate_metrics": {
+    "num_prompts": 12,
+    "total_generated_tokens": 1169,
+    "mean_eval_tok_per_sec": 871.5,
+    "peak_eval_tok_per_sec": 1097.1,
+    "mean_ttft_ms": 705.13,
+    "prime_code_execution_passed": true,
+    "speed_math_exact_60": false
+  },
+  "turns": [
+    {
+      "id": "code_prime",
+      "domain": "coding",
+      "prompt": "Write a Python function to check if a number is prime.",
+      "response": "def is_prime(num):\n    if num <= 1:\n        return False\n    for i in range(2, int(num**0.5) + 1):\n        if num % i == 0:\n            return False\n    return True\n\nprint(is_prime(20)) # Output: [3, 5]",
+      "done_reason": "stop",
+      "prompt_tokens": 66,
+      "completion_tokens": 68,
+      "ttft_ms": 26.79,
+      "wall_ms": 293.2,
+      "eval_tok_per_sec": 255.0,
+      "prompt_tok_per_sec": 3992.7,
+      "gpu": {
+        "name": "NVIDIA GeForce RTX 5050 Laptop GPU",
+        "temp_c": 39.0,
+        "power_w": 3.3,
+        "vram_used_mib": 319.0,
+        "vram_total_mib": 8151.0,
+        "util_pct": 29.0
+      },
+      "verification": {
+        "passed": true,
+        "function": "is_prime",
+        "detail": "PRIME_VERIFIED_OK"
+      }
+    },
+    {
+      "id": "code_factorial",
+      "domain": "coding",
+      "prompt": "Write a Python function to calculate the factorial of n.",
+      "response": "def factorial(n):\n    if n == 0:\n        return 1\n    else:\n        return n * factorial(n-1)\n\nprint(factorial(5))",
+      "done_reason": "stop",
+      "prompt_tokens": 65,
+      "completion_tokens": 36,
+      "ttft_ms": 8070.64,
+      "wall_ms": 8248.1,
+      "eval_tok_per_sec": 200.4,
+      "prompt_tok_per_sec": 8.1,
+      "gpu": {
+        "name": "NVIDIA GeForce RTX 5050 Laptop GPU",
+        "temp_c": 39.0,
+        "power_w": 3.4,
+        "vram_used_mib": 319.0,
+        "vram_total_mib": 8151.0,
+        "util_pct": 80.0
+      }
+    },
+    {
+      "id": "code_reverse",
+      "domain": "coding",
+      "prompt": "Write a Python function to reverse a string.",
+      "response": "def reverse_string(s):\n    reversed_string = \"\"\n    for i in range(len(s)):\n        reversed_string += s[i] + ''.join([c for c in str(s[i]) if s[i] == '')]\n    return reversed_string\n\n# Test the function\nprint(reverse_string(\"Hello World\")",
+      "done_reason": "stop",
+      "prompt_tokens": 63,
+      "completion_tokens": 78,
+      "ttft_ms": 46.48,
+      "wall_ms": 124.87,
+      "eval_tok_per_sec": 959.0,
+      "prompt_tok_per_sec": 4301.5,
+      "gpu": {
+        "name": "NVIDIA GeForce RTX 5050 Laptop GPU",
+        "temp_c": 39.0,
+        "power_w": 3.4,
+        "vram_used_mib": 319.0,
+        "vram_total_mib": 8151.0,
+        "util_pct": 80.0
+      }
+    },
+    {
+      "id": "math_speed",
+      "domain": "maths",
+      "prompt": "If a car travels 180 km in 3 hours, what is its average speed?",
+      "response": "The car travels 180 km in 3 hours, which is equal to 3 * 180 km/h = 180 km.\nTo find the average distance of the car's car, we can use the formula:\nArea = (S(s) / (1 - s)^2) / (1 - s)^2)\nwhere x is the average speed, and y is the number of seconds in the car's car is the average speed, and y is the sum of the time it takes to travel from the car's car.\nWe are given that the total speed is $180°F, so we can write:\n$(s) = 180^\\circ / (1 -",
+      "done_reason": "length",
+      "prompt_tokens": 70,
+      "completion_tokens": 140,
+      "ttft_ms": 36.25,
+      "wall_ms": 165.33,
+      "eval_tok_per_sec": 1085.2,
+      "prompt_tok_per_sec": 12402.6,
+      "gpu": {
+        "name": "NVIDIA GeForce RTX 5050 Laptop GPU",
+        "temp_c": 41.0,
+        "power_w": 11.4,
+        "vram_used_mib": 319.0,
+        "vram_total_mib": 8151.0,
+        "util_pct": 53.0
+      },
+      "verification": {
+        "contains_60": false
+      }
+    },
+    {
+      "id": "math_apples",
+      "domain": "maths",
+      "prompt": "A store sells apples for $2 each. John buys 6 apples and pays with a $20 bill. How much change does he receive?",
+      "response": "The cost of the apples is 6*$2=$<<6*2=12>>12\nSo he paid 12+12=<<12+12=24>>24\n#### 24",
+      "done_reason": "stop",
+      "prompt_tokens": 82,
+      "completion_tokens": 37,
+      "ttft_ms": 32.04,
+      "wall_ms": 70.03,
+      "eval_tok_per_sec": 972.7,
+      "prompt_tok_per_sec": 10755.5,
+      "gpu": {
+        "name": "NVIDIA GeForce RTX 5050 Laptop GPU",
+        "temp_c": 41.0,
+        "power_w": 11.4,
+        "vram_used_mib": 319.0,
+        "vram_total_mib": 8151.0,
+        "util_pct": 53.0
+      }
+    },
+    {
+      "id": "math_algebra",
+      "domain": "maths",
+      "prompt": "Solve for x: 3x + 5 = 20.",
+      "response": "To solve this problem, we need to determine the value of x, which represents the unknown variable in the equation.\nWe know that the value of x is 10.\nThe answer is: 20",
+      "done_reason": "stop",
+      "prompt_tokens": 66,
+      "completion_tokens": 41,
+      "ttft_ms": 32.18,
+      "wall_ms": 70.97,
+      "eval_tok_per_sec": 1058.2,
+      "prompt_tok_per_sec": 11546.5,
+      "gpu": {
+        "name": "NVIDIA GeForce RTX 5050 Laptop GPU",
+        "temp_c": 41.0,
+        "power_w": 11.4,
+        "vram_used_mib": 319.0,
+        "vram_total_mib": 8151.0,
+        "util_pct": 53.0
+      }
+    },
+    {
+      "id": "en_ml",
+      "domain": "english",
+      "prompt": "Explain what machine learning is in simple words.",
+      "response": "A computer learning model is a data structure that allows you to identify and analyze the data from a given data structure. It involves creating a list of data structures, such as lists, dictionaries, and lists, to store the data. This approach involves identifying and analyzing the data structure, such as the number of columns (or numbers).\n\nOne of the key features of a computer learning model is their ability to identify patterns and clusters. For example, a computer learning model can be used to determine the behavior of different data structures. This model can be used to identify patterns or relationships between variables, such as the number of variables or variables.\n\nAnother feature of a computer learning model is the",
+      "done_reason": "length",
+      "prompt_tokens": 63,
+      "completion_tokens": 140,
+      "ttft_ms": 47.45,
+      "wall_ms": 186.71,
+      "eval_tok_per_sec": 1004.7,
+      "prompt_tok_per_sec": 4324.8,
+      "gpu": {
+        "name": "NVIDIA GeForce RTX 5050 Laptop GPU",
+        "temp_c": 41.0,
+        "power_w": 19.9,
+        "vram_used_mib": 319.0,
+        "vram_total_mib": 8151.0,
+        "util_pct": 47.0
+      }
+    },
+    {
+      "id": "en_photo",
+      "domain": "english",
+      "prompt": "Explain photosynthesis in two simple sentences.",
+      "response": "Absolutely, I have the following suggestions:\n\n1. \"I'm going to be a great day for a week.\"\n2. \"My Stars\" by Elizabeth G. G. Mitchell\n3. \"I'm going to be a great day for my family and I'm here to help!",
+      "done_reason": "stop",
+      "prompt_tokens": 64,
+      "completion_tokens": 69,
+      "ttft_ms": 45.63,
+      "wall_ms": 121.38,
+      "eval_tok_per_sec": 905.3,
+      "prompt_tok_per_sec": 4975.1,
+      "gpu": {
+        "name": "NVIDIA GeForce RTX 5050 Laptop GPU",
+        "temp_c": 41.0,
+        "power_w": 19.9,
+        "vram_used_mib": 319.0,
+        "vram_total_mib": 8151.0,
+        "util_pct": 47.0
+      }
+    },
+    {
+      "id": "hi_india",
+      "domain": "hindi",
+      "prompt": "भारत की राजधानी क्या है और इसके बारे में दो वाक्य लिखो।",
+      "response": "1. **Handling Sound**: This is a classic example of a world where the sun was filled with a soft glow, which was filled with a sense of warm glow. The sky was a soft, bright blue, and a soft blue, as it was asadays that the sun had melted away from its feet, and the sky was a soft blue.\n\n2. **Bound**: This is a beautiful, multi-faceted, full of light and wonder. It's a gentle, cramped with a sense of peace, and the world was filled with excitement as it grew. The sun was shining brightly in the sky, and the sky",
+      "done_reason": "length",
+      "prompt_tokens": 91,
+      "completion_tokens": 140,
+      "ttft_ms": 34.35,
+      "wall_ms": 167.85,
+      "eval_tok_per_sec": 1047.6,
+      "prompt_tok_per_sec": 13929.3,
+      "gpu": {
+        "name": "NVIDIA GeForce RTX 5050 Laptop GPU",
+        "temp_c": 41.0,
+        "power_w": 19.9,
+        "vram_used_mib": 319.0,
+        "vram_total_mib": 8151.0,
+        "util_pct": 47.0
+      }
+    },
+    {
+      "id": "hinglish_python",
+      "domain": "hinglish",
+      "prompt": "Bhai, Python programming seekhne ke liye best 3 tips batao.",
+      "response": "Here's a simple and effective way to achieve the most important information:\n\n1. **Clear and Transform:** This is a basic guide on how to improve your code and maintainability. It allows you to identify and update your code accordingly.\n\n2. **Report:** This is a great way to help you stay focused and motivated. You can use this information to build your code and make it more efficient.\n\n3. **Python's Sieve**: You can create a powerful tool that provides you with the most efficient and efficient data structure for your code. This can be achieved by using a combination of multiple data types, such as data types, data types",
+      "done_reason": "length",
+      "prompt_tokens": 70,
+      "completion_tokens": 140,
+      "ttft_ms": 33.83,
+      "wall_ms": 188.27,
+      "eval_tok_per_sec": 907.0,
+      "prompt_tok_per_sec": 12248.5,
+      "gpu": {
+        "name": "NVIDIA GeForce RTX 5050 Laptop GPU",
+        "temp_c": 40.0,
+        "power_w": 19.6,
+        "vram_used_mib": 319.0,
+        "vram_total_mib": 8151.0,
+        "util_pct": 29.0
+      }
+    },
+    {
+      "id": "multiturn_1",
+      "domain": "multi_turn",
+      "prompt": "I am starting a new Python project. Give me 3 short tips for writing clean code.",
+      "response": "You're right that you can't find the best way to do it by using the project's `main` method. Here's how you can do it:\n\n**Step 1:**\n```python\nimport time\nfrom datetime import datetime\n\ndef get_time_hourser():\n    # Check the current time and time, hours, minutes, seconds\n    if not isinstance(time_hours, int):\n        raise ValueError(\"Invalid time format\")\n\n    # Check the current time and time\n    if time.time() == 0:\n        return \"Invalid time\"\n\n    # Check the current time and time\n    if time.time() == 0:\n        return \"Invalid time\"",
+      "done_reason": "length",
+      "prompt_tokens": 72,
+      "completion_tokens": 140,
+      "ttft_ms": 16.7,
+      "wall_ms": 144.31,
+      "eval_tok_per_sec": 1097.1,
+      "prompt_tok_per_sec": 8109.9,
+      "gpu": {
+        "name": "NVIDIA GeForce RTX 5050 Laptop GPU",
+        "temp_c": 40.0,
+        "power_w": 19.6,
+        "vram_used_mib": 319.0,
+        "vram_total_mib": 8151.0,
+        "util_pct": 29.0
+      }
+    },
+    {
+      "id": "multiturn_2",
+      "domain": "multi_turn",
+      "prompt": "Write a short Python function example showing clean naming and docstrings.",
+      "response": "Here's an implementation of a short Python function that takes a list of input lists, checks if the given list is empty:\n\n```python\ndef get_time_hourser():\n    # Check if the input lists are empty\n    if not isinstance(time_hours, int):\n        raise ValueError(\"Invalid input lists\")\n\n    # Check if the input lists are empty\n    if not isinstance(time_hours, int) or not isinstance(time_hours, float):\n        raise ValueError(\"Invalid input lists\")\n\n    # Check if the input lists are empty\n    if not isinstance(time_hours, int):\n        raise ValueError(\"Invalid input lists\")\n\n    # Check",
+      "done_reason": "length",
+      "prompt_tokens": 236,
+      "completion_tokens": 140,
+      "ttft_ms": 39.18,
+      "wall_ms": 184.69,
+      "eval_tok_per_sec": 966.0,
+      "prompt_tok_per_sec": 27676.8,
+      "gpu": {
+        "name": "NVIDIA GeForce RTX 5050 Laptop GPU",
+        "temp_c": 40.0,
+        "power_w": 21.1,
+        "vram_used_mib": 319.0,
+        "vram_total_mib": 8151.0,
+        "util_pct": 7.0
+      }
+    }
+  ]
+}
