@@ -1,13 +1,18 @@
 <div align="center">
-  <img src="assets/burgq-banner.svg" alt="BURG Q — Hybrid Quantum–Classical AI Training Framework" width="100%" />
+  <img src="assets/burgq-banner.png" alt="BURG Q by Obscuro Studio — Hybrid Quantum–Classical AI & FTQC Framework" width="100%" />
 
   <p>
-    <a href="https://github.com/dhuruvm/BurgQ/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/release-v3.0.0-38bdf8?style=flat-square" alt="Release v3.0.0" /></a>
+    <img src="assets/burgq-icon.png" alt="BurgQ Icon" width="56" align="absmiddle" />
+    &nbsp;&nbsp;<strong>Published by <a href="https://github.com/Obscuro-Studio">Obscuro Studio</a></strong>
+  </p>
+
+  <p>
+    <a href="https://github.com/Obscuro-Studio/BurgQ/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/release-v3.0.0-ffffff?style=flat-square&labelColor=000000" alt="Release v3.0.0" /></a>
     <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-3776ab?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" /></a>
     <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-13%20crates-f97316?style=flat-square&logo=rust&logoColor=white" alt="Rust 13 Crates" /></a>
     <a href="https://learn.microsoft.com/azure/quantum/"><img src="https://img.shields.io/badge/Q%23%20%2F%20QIR-v1.7%20Base-818cf8?style=flat-square" alt="Q# and QIR v1.7" /></a>
-    <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/PyTorch-2.2%2B-ee4c2c?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch 2.2+" /></a>
-    <a href="https://github.com/dhuruvm/BurgQ/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-GitHub%20Actions-10b981?style=flat-square&logo=githubactions&logoColor=white" alt="CI" /></a>
+    <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/PyTorch-2.3%2B-ee4c2c?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch 2.3+" /></a>
+    <a href="https://github.com/Obscuro-Studio/BurgQ/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-GitHub%20Actions-10b981?style=flat-square&logo=githubactions&logoColor=white" alt="CI" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0ea5e9?style=flat-square" alt="MIT License" /></a>
   </p>
 
@@ -277,7 +282,7 @@ See [docs/cli.md](docs/cli.md) for full options and sample outputs.
 ```text
 BurgQ/
 |-- .github/                    # GitHub Actions CI, issue & PR templates
-|-- assets/                     # Visual hero banner SVG
+|-- assets/                     # Official Obscuro Studio BurgQ icon & banner (PNG + SVG)
 |-- Cargo.toml                  # 11-crate Rust workspace (v1.0.0)
 |-- pyproject.toml              # Maturin + pytest + tiered optional deps + CLI
 |-- CITATION.cff                # Machine-readable academic citation (CFF 1.2.0)
@@ -304,12 +309,12 @@ BurgQ/
 If you use BURG Q in research or engineering work, cite it via [`CITATION.cff`](CITATION.cff) or:
 
 ```bibtex
-@software{burgq_2026,
-  author  = {Dhuruv M},
-  title   = {{BURG Q}: Hybrid Quantum--Classical AI Training Framework (Python, Rust, Q\#)},
-  version = {2.0.0},
-  year    = {2026},
-  url     = {https://github.com/dhuruvm/BurgQ}
+@software{burgq_2027,
+  author  = {Obscuro Studio},
+  title   = {{BURG Q}: Industrial Hybrid Quantum--Classical AI, VLM, Agentic \& FTQC/QEC Framework (Python, Rust, Q\#)},
+  version = {3.0.0},
+  year    = {2027},
+  url     = {https://github.com/Obscuro-Studio/BurgQ}
 }
 ```
 

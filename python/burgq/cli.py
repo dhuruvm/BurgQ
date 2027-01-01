@@ -15,10 +15,12 @@ from burgq.compiler import build_circuit_spec, compile_circuit
 from burgq.config import ProvenanceRecord
 from burgq.training.checkpoints import inspect_checkpoint
 from burgq.training.gradients import verify_layer_gradients
+from burgq.brand import GITHUB_REPO_URL, PUBLISHER
 from burgq.tui import (
     THEME_ORDER,
     THEMES,
     StudioSession,
+    attach_mini_icon,
     enable_windows_ansi,
     fg,
     fg_bold,
@@ -27,6 +29,7 @@ from burgq.tui import (
     gradient_text,
     read_framed_input,
     render_banner,
+    render_burgq_icon,
     render_circuit_ascii,
     render_expval_bars,
     render_panel,
@@ -102,7 +105,7 @@ def _render_tips(session: StudioSession) -> str:
             fg_bold(th.primary_rgb, "Tips for getting started:", c),
             f"  1. {fg(th.accent_rgb, '/help', c)} for all commands, or press {fg(th.secondary_rgb, 'Tab', c)} to autocomplete.",
             f"  2. Try {fg(th.accent_rgb, '/circuit', c)}, {fg(th.accent_rgb, '/simulate', c)}, or {fg(th.accent_rgb, '/train moons 10', c)} live.",
-            f"  3. Run {fg(th.accent_rgb, '/theme', c)} (or {fg(th.secondary_rgb, 'Ctrl+T', c)}) to switch palettes {ic.bullet} {fg(th.accent_rgb, '/art network', c)} for poster mode.",
+            f"  3. Run {fg(th.accent_rgb, '/theme', c)} (or {fg(th.secondary_rgb, 'Ctrl+T', c)}) to switch palettes {ic.bullet} {fg(th.accent_rgb, '/icon', c)} emblem {ic.bullet} {fg(th.accent_rgb, '/art wordmark', c)}.",
         ]
     )
 
@@ -134,7 +137,7 @@ def _render_themes_gallery(session: StudioSession) -> str:
     lines = render_table(["Theme", "Gradient Swatch", "Default Art", "Description"], rows, th, ascii_only=session.ascii_only, color=c)
     lines.append("")
     lines.append(fg(th.muted_rgb, f"Switch with: burgq --theme <name>   or inside studio: /theme <name>   {ic.bullet}   --ascii for pure 7-bit ASCII", c))
-    return render_panel(f"{ic.theme} BURG Q Color Schemes", lines, th, ascii_only=session.ascii_only, color=c)
+    return render_panel(f"{ic.theme} {PUBLISHER} {ic.bullet} BurgQ Color Schemes", lines, th, ascii_only=session.ascii_only, color=c)
 
 
 def _render_info_card(session: StudioSession, data: dict[str, Any]) -> str:
@@ -143,14 +146,17 @@ def _render_info_card(session: StudioSession, data: dict[str, Any]) -> str:
     c = session.color
     prov = data["provenance"]
     ri = prov["rust_core"]
-    lines = [
+    meta_lines = [
         f"{ic.quantum} {fg_bold(th.primary_rgb, 'Framework', c)}:   BURG Q v{data['version']}",
+        f"{ic.lock} {fg_bold(th.primary_rgb, 'Publisher', c)}:   {PUBLISHER}",
+        f"{ic.spark} {fg_bold(th.primary_rgb, 'Repository', c)}:  {GITHUB_REPO_URL}",
         f"{ic.spark} {fg_bold(th.primary_rgb, 'Python', c)}:      {prov['python_version']} ({prov['platform']})",
-        f"{ic.circuit} {fg_bold(th.primary_rgb, 'Rust Core', c)}:   v{ri.get('crate_version')} | {ri.get('crate_count', 13)} crates | {ri.get('rayon_threads')} Rayon threads | SV {ri.get('max_simulator_qubits')}q / MPS {ri.get('max_mps_qubits', 256)}q / Cliff {ri.get('max_clifford_qubits', 4096)}q",
-        f"{ic.backend} {fg_bold(th.primary_rgb, 'Backends', c)}:    {', '.join(data['backends'])}",
-        "",
-        fg_bold(th.secondary_rgb, "Installed Packages:", c),
+        f"{ic.circuit} {fg_bold(th.primary_rgb, 'Rust Core', c)}:   v{ri.get('crate_version')} | {ri.get('crate_count', 13)} crates | {ri.get('rayon_threads')} threads",
+        f"{ic.circuit} {fg_bold(th.primary_rgb, 'Sim Limits', c)}:  SV {ri.get('max_simulator_qubits')}q / MPS {ri.get('max_mps_qubits', 256)}q / Cliff {ri.get('max_clifford_qubits', 4096)}q",
+        f"{ic.backend} {fg_bold(th.primary_rgb, 'Backends', c)}:    {len(data['backends'])} registered",
     ]
+    lines = attach_mini_icon(meta_lines, th, ascii_only=session.ascii_only, color=c)
+    lines.extend(["", fg_bold(th.secondary_rgb, "Installed Packages:", c)])
     pkg_rows = [[k, str(v)] for k, v in prov["packages"].items()]
     lines.extend(render_table(["Package", "Version"], pkg_rows, th, ascii_only=session.ascii_only, color=c))
     return render_panel(f"{ic.quantum} BURG Q Runtime Info", lines, th, ascii_only=session.ascii_only, color=c)
@@ -224,14 +230,24 @@ def _render_doctor_card(session: StudioSession, all_ok: bool, checks: dict[str, 
             summary = str(detail.get("error", "error"))
         rows.append([status, name, summary])
 
-    lines = render_table(["Status", "Subsystem", "Details"], rows, th, ascii_only=session.ascii_only, color=c)
-    lines.append("")
     verdict = (
         fg_bold(th.success_rgb, f"{ic.ok} Local runtime healthy and ready.", c)
         if all_ok
         else fg_bold(th.error_rgb, f"{ic.err} One or more local checks failed.", c)
     )
-    lines.append(verdict)
+    lines = attach_mini_icon(
+        [
+            fg_bold(th.primary_rgb, f"{PUBLISHER} // Runtime Health Check", c),
+            fg(th.muted_rgb, GITHUB_REPO_URL, c),
+            "",
+            verdict,
+        ],
+        th,
+        ascii_only=session.ascii_only,
+        color=c,
+    )
+    lines.append("")
+    lines.extend(render_table(["Status", "Subsystem", "Details"], rows, th, ascii_only=session.ascii_only, color=c))
     return render_panel(f"{ic.spark} BURG Q Doctor", lines, th, ascii_only=session.ascii_only, color=c)
 
 
@@ -241,12 +257,6 @@ def _render_memory_card(session: StudioSession, stats: dict[str, Any], sizing: l
     c = session.color
     max_mb = stats["max_budget_mb"]
     peak_mb = stats["peak_mb"]
-    header = (
-        f"Budget: {fg_bold(th.primary_rgb, f'{max_mb:.1f} MB', c)}  {ic.bullet}  "
-        f"Peak: {fg(th.accent_rgb, f'{peak_mb:.3f} MB', c)}  {ic.bullet}  "
-        f"Pool reuses: {stats['pooled_reuses']}  {ic.bullet}  "
-        f"Cache: {stats['cache_entries']}/{stats['cache_capacity']} (hits={stats['cache_hits']})"
-    )
     rows = [
         [
             f"{r['qubits']}q",
@@ -256,7 +266,19 @@ def _render_memory_card(session: StudioSession, stats: dict[str, Any], sizing: l
         ]
         for r in sizing
     ]
-    lines = [header, ""]
+    lines = attach_mini_icon(
+        [
+            fg_bold(th.primary_rgb, f"{PUBLISHER} // Memory Arena", c),
+            f"Budget: {fg_bold(th.primary_rgb, f'{max_mb:.1f} MB', c)}",
+            f"Peak:   {fg(th.accent_rgb, f'{peak_mb:.3f} MB', c)}",
+            f"Pool reuses: {stats['pooled_reuses']}",
+            f"Cache: {stats['cache_entries']}/{stats['cache_capacity']} (hits={stats['cache_hits']})",
+        ],
+        th,
+        ascii_only=session.ascii_only,
+        color=c,
+    )
+    lines.append("")
     lines.extend(render_table(["Qubits", "Statevector", "Adjoint 4x", "Density Matrix"], rows, th, ascii_only=session.ascii_only, color=c))
     return render_panel(f"{ic.memory} BURG Q Memory Arena", lines, th, ascii_only=session.ascii_only, color=c)
 
@@ -421,7 +443,8 @@ def _render_studio_help(session: StudioSession) -> str:
     rows = [
         [fg(th.accent_rgb, "/help", c), "Show this command guide"],
         [fg(th.accent_rgb, "/theme [name]", c), f"Show swatches or switch palette ({', '.join(THEME_ORDER)})"],
-        [fg(th.accent_rgb, "/art [gemini|network|both]", c), "Switch or preview banner ASCII artwork"],
+        [fg(th.accent_rgb, "/art [burgq|icon|wordmark|gemini|network|both]", c), "Switch or preview banner ASCII artwork"],
+        [fg(th.accent_rgb, "/icon [full|mini]", c), "Render the official Obscuro Studio BurgQ pixel bug icon"],
         [fg(th.accent_rgb, "/ascii [on|off]", c), "Toggle pure 7-bit ASCII vs Unicode icons & borders"],
         [fg(th.accent_rgb, "/use key=val ...", c), "Set qubits, layers, circuit, backend, gradient, or shots"],
         [fg(th.accent_rgb, "/circuit [tpl] [q] [L]", c), "Draw color-coded ASCII quantum circuit diagram"],
@@ -480,11 +503,14 @@ def _handle_slash_command(session: StudioSession, raw: str) -> bool:
                 )
         elif cmd == "/art":
             mode = args[0].lower() if args else "auto"
-            if mode not in ("auto", "gemini", "network", "both"):
-                raise ValueError("Use: /art auto|gemini|network|both")
+            if mode not in ("auto", "burgq", "icon", "wordmark", "gemini", "network", "both"):
+                raise ValueError("Use: /art auto|burgq|icon|wordmark|gemini|network|both")
             if mode != "both":
                 session.art = mode
             click.echo(render_banner(session.theme, art=mode, ascii_only=session.ascii_only, color=c))
+        elif cmd == "/icon":
+            mini = bool(args and args[0].lower() == "mini")
+            click.echo(render_burgq_icon(session.theme, mini=mini, ascii_only=session.ascii_only, color=c))
         elif cmd == "/ascii":
             if args and args[0].lower() in ("on", "true", "1"):
                 session.ascii_only = True
@@ -622,12 +648,12 @@ def run_interactive_shell(session: StudioSession) -> None:
 
 @click.group(invoke_without_command=True)
 @click.option("--theme", type=click.Choice(THEME_ORDER, case_sensitive=False), default=None, help="Color scheme for banners, icons, and panels.")
-@click.option("--art", type=click.Choice(["auto", "gemini", "network"], case_sensitive=False), default="auto", help="Banner artwork style.")
+@click.option("--art", type=click.Choice(["auto", "burgq", "icon", "wordmark", "gemini", "network"], case_sensitive=False), default="auto", help="Banner artwork style.")
 @click.option("--ascii", "ascii_only", is_flag=True, help="Use pure 7-bit ASCII icons, borders, and banners.")
 @click.option("--no-color", is_flag=True, help="Disable ANSI color escapes.")
 @click.pass_context
 def main(ctx: click.Context, theme: str | None, art: str, ascii_only: bool, no_color: bool) -> None:
-    """BURG Q — Interactive Hybrid Quantum-Classical AI Studio CLI."""
+    """Obscuro Studio BurgQ — Interactive Hybrid Quantum-Classical AI Studio CLI."""
     session = _build_session(theme=theme, art=art.lower(), ascii_only=ascii_only, no_color=no_color)
     ctx.obj = session
     if ctx.invoked_subcommand is None:
@@ -653,13 +679,22 @@ def themes(ctx: click.Context) -> None:
 
 
 @main.command()
-@click.option("--style", type=click.Choice(["auto", "gemini", "network", "both"], case_sensitive=False), default="auto", show_default=True)
+@click.option("--style", type=click.Choice(["auto", "burgq", "icon", "wordmark", "gemini", "network", "both"], case_sensitive=False), default="auto", show_default=True)
 @click.pass_context
 def banner(ctx: click.Context, style: str) -> None:
-    """Render the BURG Q ASCII/ANSI pixel banners and halftone Bloch sphere."""
+    """Render the official Obscuro Studio BurgQ ASCII/Unicode banner or poster."""
     session = _get_session(ctx)
     art_mode = session.art if style.lower() == "auto" else style.lower()
     click.echo(render_banner(session.theme, art=art_mode, ascii_only=session.ascii_only, color=session.color))
+
+
+@main.command()
+@click.option("--mini", is_flag=True, help="Render the compact 14-column bug icon.")
+@click.pass_context
+def icon(ctx: click.Context, mini: bool) -> None:
+    """Render the official Obscuro Studio pixel-art BurgQ bug icon."""
+    session = _get_session(ctx)
+    click.echo(render_burgq_icon(session.theme, mini=mini, ascii_only=session.ascii_only, color=session.color))
 
 
 @main.command("circuit")

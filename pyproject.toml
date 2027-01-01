@@ -9,7 +9,7 @@ description = "BURG Q — Industrial Hybrid Quantum-Classical AI, VLM, Agentic &
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
-authors = [{ name = "Dhuruv M" }]
+authors = [{ name = "Obscuro Studio" }]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Science/Research",
@@ -97,11 +97,11 @@ all = [
 dev = ["pytest>=8.0", "maturin>=1.7,<2.0", "twine>=5.0"]
 
 [project.urls]
-Homepage = "https://github.com/dhuruvm/BurgQ"
-Repository = "https://github.com/dhuruvm/BurgQ"
-Documentation = "https://github.com/dhuruvm/BurgQ/tree/main/docs"
-Issues = "https://github.com/dhuruvm/BurgQ/issues"
-Changelog = "https://github.com/dhuruvm/BurgQ/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/Obscuro-Studio/BurgQ"
+Repository = "https://github.com/Obscuro-Studio/BurgQ"
+Documentation = "https://github.com/Obscuro-Studio/BurgQ/tree/main/docs"
+Issues = "https://github.com/Obscuro-Studio/BurgQ/issues"
+Changelog = "https://github.com/Obscuro-Studio/BurgQ/blob/main/CHANGELOG.md"
 
 [project.scripts]
 burgq = "burgq.cli:main"

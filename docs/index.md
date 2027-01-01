@@ -1,6 +1,11 @@
+<div align="center">
+  <img src="../assets/burgq-banner.png" alt="BURG Q by Obscuro Studio" width="100%" />
+  <p><img src="../assets/burgq-icon.png" alt="BurgQ Icon" width="44" align="absmiddle" /> &nbsp;<strong>Published by Obscuro Studio</strong></p>
+</div>
+
 # BURG Q Documentation Hub
 
-Welcome to the official documentation for **BURG Q v2.0.0** — a universal hybrid quantum–classical AI training library built with **Python**, **Rust** (12 crates), and **Q# / QIR v1.7**.
+Welcome to the official documentation for **BURG Q v3.0.0** by **Obscuro Studio** — an industrial hybrid quantum–classical AI, VLM, agentic & FTQC/QEC library built with **Python**, **Rust** (13 crates), and **Q# / QIR v1.7**.
 
 ## Core Guides
 

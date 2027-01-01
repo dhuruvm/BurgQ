@@ -1,14 +1,13 @@
-"""Zero-dependency 24-bit ANSI/ASCII Studio TUI engine for the BURG Q CLI.
+"""Zero-dependency 24-bit ANSI/ASCII Studio TUI engine for the Obscuro Studio BurgQ CLI.
 
 Provides:
+- Official pixel-accurate **BurgQ** bug icon and framed wordmark banner (Unicode half-blocks & 7-bit ASCII).
 - Six harmonized color schemes (`nebula`, `republic`, `cryo`, `amber_lab`, `phosphor`, `plasma`).
-- Two flagship ASCII/ANSI visual banners:
-  * `gemini`: 3D extruded drop-shadow block-pixel `> BURG Q` wordmark with horizontal RGB gradient.
-  * `network`: Editorial pixel-grid `HYBRID / QUANTUM / STATES` poster with halftone Bloch sphere.
+- Multiple banner styles: `burgq` (default official icon + wordmark), `icon`, `wordmark`, `gemini`, `network`, `both`.
 - Matched Unicode and pure 7-bit ASCII icons & box borders (`--ascii` + `--no-color`).
 - Layout primitives: framed panels, aligned tables, signed expectation bars, sparklines,
   and color-coded multi-wire quantum circuit diagrams rendered directly from BHIR JSON.
-- Gemini-style framed interactive Studio prompt with live cursor, placeholder hint,
+- Framed interactive Studio prompt with live cursor, placeholder hint,
   command history, Tab completion, and `Ctrl+T` theme cycling on TTY terminals.
 """
 
@@ -25,6 +24,17 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from burgq.brand import (
+    BURGQ_BANNER_ASCII,
+    BURGQ_BANNER_UNICODE,
+    BURGQ_ICON_ASCII,
+    BURGQ_ICON_MINI_ASCII,
+    BURGQ_ICON_MINI_UNICODE,
+    BURGQ_ICON_UNICODE,
+    BURGQ_WORDMARK_ASCII,
+    BURGQ_WORDMARK_UNICODE,
+    PUBLISHER,
+)
 from burgq.compiler import compile_circuit
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -191,7 +201,7 @@ THEMES: dict[str, Theme] = {
         name="nebula",
         label="Nebula",
         description="Gemini-inspired electric blue -> indigo -> violet -> coral",
-        default_art="gemini",
+        default_art="burgq",
         gradient_stops=((76, 166, 255), (108, 134, 245), (168, 114, 232), (229, 115, 146)),
         shadow_rgb=(46, 42, 74),
         primary_rgb=(108, 156, 255),
@@ -206,8 +216,8 @@ THEMES: dict[str, Theme] = {
     "republic": Theme(
         name="republic",
         label="Republic",
-        description="Editorial monochrome silver, stark white & halftone charcoal",
-        default_art="network",
+        description="Official Obscuro Studio monochrome white, silver & halftone charcoal",
+        default_art="burgq",
         gradient_stops=((255, 255, 255), (220, 224, 232), (168, 174, 186), (112, 118, 130)),
         shadow_rgb=(54, 58, 66),
         primary_rgb=(245, 247, 250),
@@ -223,7 +233,7 @@ THEMES: dict[str, Theme] = {
         name="cryo",
         label="Cryo",
         description="Dilution-fridge cyan -> ice teal -> deep sapphire",
-        default_art="gemini",
+        default_art="burgq",
         gradient_stops=((103, 232, 249), (45, 212, 191), (56, 189, 248), (59, 130, 246)),
         shadow_rgb=(22, 54, 72),
         primary_rgb=(56, 189, 248),
@@ -239,7 +249,7 @@ THEMES: dict[str, Theme] = {
         name="amber_lab",
         label="Amber Lab",
         description="Warm phosphor lab gold -> amber -> vermilion",
-        default_art="gemini",
+        default_art="burgq",
         gradient_stops=((253, 224, 71), (251, 191, 36), (249, 115, 22), (239, 68, 68)),
         shadow_rgb=(74, 42, 22),
         primary_rgb=(251, 191, 36),
@@ -255,7 +265,7 @@ THEMES: dict[str, Theme] = {
         name="phosphor",
         label="Phosphor",
         description="Retro CRT neon mint -> emerald -> jade teal",
-        default_art="network",
+        default_art="burgq",
         gradient_stops=((187, 247, 208), (74, 222, 128), (16, 185, 129), (20, 184, 166)),
         shadow_rgb=(20, 62, 46),
         primary_rgb=(74, 222, 128),
@@ -271,7 +281,7 @@ THEMES: dict[str, Theme] = {
         name="plasma",
         label="Plasma",
         description="Ion-trap laser rose -> fuchsia -> ultraviolet -> cyan",
-        default_art="gemini",
+        default_art="burgq",
         gradient_stops=((251, 113, 133), (232, 121, 249), (167, 139, 250), (56, 189, 248)),
         shadow_rgb=(64, 30, 68),
         primary_rgb=(232, 121, 249),
@@ -339,7 +349,7 @@ _UNICODE_ICONS = Icons(
     lock="⚿",
     bullet="•",
     arrow="→",
-    badge="⏣ × burg_q_",
+    badge="◈ × Obscuro Studio",
     wire="─",
     ctrl="●",
     targ="⊕",
@@ -362,7 +372,7 @@ _ASCII_ICONS = Icons(
     lock="[+]",
     bullet="*",
     arrow="->",
-    badge="[o/o] x burg_q_",
+    badge="[B] x Obscuro Studio",
     wire="-",
     ctrl="*",
     targ="+",
@@ -619,9 +629,13 @@ def render_network_states_banner(
         if word_idx < 2:
             left.append("")
     left.append("")
-    left.append(fg(theme.muted_rgb, "BURG Q Quantum Lab", color))
+    left.append(fg(theme.muted_rgb, f"{PUBLISHER} // BurgQ Lab", color))
     left.append(fg(theme.muted_rgb, f"Python {icons.bullet} Rust {icons.bullet} Q#", color))
-    left.append(fg(theme.secondary_rgb, "v0.2.0 // 10 crates", color))
+    try:
+        from burgq import __version__ as _bq_ver
+    except Exception:
+        _bq_ver = "3.0.0"
+    left.append(fg(theme.secondary_rgb, f"v{_bq_ver} // 13 crates", color))
 
     left_w = max(visible_len(line) for line in left)
     sphere_rows = len(left)
@@ -634,6 +648,103 @@ def render_network_states_banner(
     return "\n".join(combined)
 
 
+def _colorize_art_lines(
+    art: Sequence[str],
+    theme: Theme,
+    *,
+    color: bool = True,
+    vertical: bool = False,
+) -> list[str]:
+    if not color:
+        return list(art)
+    max_w = max((len(ln) for ln in art), default=1)
+    n_rows = max(1, len(art) - 1)
+    out: list[str] = []
+    for r, ln in enumerate(art):
+        if vertical:
+            out.append(fg(lerp_gradient(theme.gradient_stops, r / n_rows), ln, True))
+        else:
+            parts: list[str] = []
+            denom = max(1, max_w - 1)
+            for c, ch in enumerate(ln):
+                if ch == " ":
+                    parts.append(" ")
+                else:
+                    parts.append(fg(lerp_gradient(theme.gradient_stops, c / denom), ch, True))
+            out.append("".join(parts))
+    return out
+
+
+def render_burgq_icon(
+    theme: Theme,
+    *,
+    mini: bool = False,
+    ascii_only: bool = False,
+    color: bool = True,
+) -> str:
+    """Render the official Obscuro Studio pixel-art BurgQ bug icon."""
+    if mini:
+        art = BURGQ_ICON_MINI_ASCII if ascii_only else BURGQ_ICON_MINI_UNICODE
+    else:
+        art = BURGQ_ICON_ASCII if ascii_only else BURGQ_ICON_UNICODE
+    return "\n".join(_colorize_art_lines(art, theme, color=color, vertical=True))
+
+
+def render_burgq_wordmark(
+    theme: Theme,
+    *,
+    ascii_only: bool = False,
+    color: bool = True,
+) -> str:
+    """Render the official framed `BurgQ` wordmark nameplate."""
+    art = BURGQ_WORDMARK_ASCII if ascii_only else BURGQ_WORDMARK_UNICODE
+    return "\n".join(_colorize_art_lines(art, theme, color=color, vertical=False))
+
+
+def attach_mini_icon(
+    lines: Sequence[str],
+    theme: Theme,
+    *,
+    ascii_only: bool = False,
+    color: bool = True,
+) -> list[str]:
+    """Place the compact pixel-art BurgQ bug icon to the left of text lines."""
+    raw_icon = BURGQ_ICON_MINI_ASCII if ascii_only else BURGQ_ICON_MINI_UNICODE
+    icon_w = max((len(ln) for ln in raw_icon), default=14)
+    colored_icon = _colorize_art_lines(raw_icon, theme, color=color, vertical=True)
+    total = max(len(colored_icon), len(lines))
+    merged: list[str] = []
+    for i in range(total):
+        left = colored_icon[i] if i < len(colored_icon) else ""
+        right = lines[i] if i < len(lines) else ""
+        merged.append(f"{pad_right(left, icon_w)}   {right}" if right else pad_right(left, icon_w))
+    return merged
+
+
+def render_burgq_banner(
+    theme: Theme,
+    *,
+    ascii_only: bool = False,
+    color: bool = True,
+) -> str:
+    """Render the official Obscuro Studio BurgQ bug icon + framed wordmark banner."""
+    icons = get_icons(ascii_only)
+    art = BURGQ_BANNER_ASCII if ascii_only else BURGQ_BANNER_UNICODE
+    colored = _colorize_art_lines(art, theme, color=color, vertical=True)
+    try:
+        from burgq import __version__ as _bq_ver
+    except Exception:
+        _bq_ver = "3.0.0"
+    tag = (
+        f"{PUBLISHER}  {icons.bullet}  Python  {icons.bullet}  Rust (13 crates)  "
+        f"{icons.bullet}  Q#  {icons.bullet}  v{_bq_ver}"
+    )
+    pad = max(0, (72 - len(tag)) // 2)
+    colored.append("")
+    colored.append((" " * pad) + fg(theme.muted_rgb, tag, color))
+    return "\n".join(colored)
+
+
 def render_banner(
     theme: Theme,
     *,
@@ -642,13 +753,21 @@ def render_banner(
     color: bool = True,
 ) -> str:
     mode = theme.default_art if art == "auto" else art
+    if mode == "burgq":
+        return render_burgq_banner(theme, ascii_only=ascii_only, color=color)
+    if mode == "icon":
+        return render_burgq_icon(theme, mini=False, ascii_only=ascii_only, color=color)
+    if mode == "wordmark":
+        return render_burgq_wordmark(theme, ascii_only=ascii_only, color=color)
     if mode == "network":
         return render_network_states_banner(theme, ascii_only=ascii_only, color=color)
+    if mode == "gemini":
+        return render_gemini_banner(theme, ascii_only=ascii_only, color=color)
     if mode == "both":
-        b1 = render_gemini_banner(theme, ascii_only=ascii_only, color=color)
+        b1 = render_burgq_banner(theme, ascii_only=ascii_only, color=color)
         b2 = render_network_states_banner(theme, ascii_only=ascii_only, color=color)
         return f"{b1}\n\n{b2}"
-    return render_gemini_banner(theme, ascii_only=ascii_only, color=color)
+    return render_burgq_banner(theme, ascii_only=ascii_only, color=color)
 
 
 def theme_swatch(theme: Theme, *, ascii_only: bool = False, color: bool = True, width: int = 24) -> str:
@@ -922,6 +1041,7 @@ SLASH_COMMANDS = (
     "/help",
     "/theme",
     "/art",
+    "/icon",
     "/ascii",
     "/use",
     "/circuit",
@@ -960,7 +1080,10 @@ def render_studio_chrome(session: StudioSession, rust_info: dict[str, Any], max_
 
     # 1. Context line above the box
     threads = rust_info.get("rayon_threads", "?")
-    left_ctx = f"Using Rust Core v{rust_info.get('crate_version', '0.2.0')} ({threads} threads) {icons.bullet} /help for commands"
+    left_ctx = (
+        f"{PUBLISHER} {icons.bullet} Rust Core v{rust_info.get('crate_version', '3.0.0')} "
+        f"({threads} threads) {icons.bullet} /help"
+    )
     right_ctx = f"{theme.label.upper()} mode {icons.bullet} Ctrl+T theme"
     gap_top = max(2, w - visible_len(left_ctx) - visible_len(right_ctx))
     ctx_line = fg(theme.muted_rgb, left_ctx, c) + (" " * gap_top) + fg(theme.accent_rgb, right_ctx, c)

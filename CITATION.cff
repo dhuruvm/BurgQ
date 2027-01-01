@@ -3,13 +3,13 @@ title: "BURG Q: Hybrid Quantum-Classical AI Training Framework (Python, Rust, Q#
 message: "If you use BURG Q in your research or engineering work, please cite it using this metadata."
 type: software
 authors:
-  - name: "Dhuruv M"
-    alias: "dhuruvm"
-version: "2.0.0"
-date-released: "2026-12-30"
+  - name: "Obscuro Studio"
+    alias: "Obscuro-Studio"
+version: "3.0.0"
+date-released: "2027-01-01"
 license: MIT
-repository-code: "https://github.com/dhuruvm/BurgQ"
-url: "https://github.com/dhuruvm/BurgQ"
+repository-code: "https://github.com/Obscuro-Studio/BurgQ"
+url: "https://github.com/Obscuro-Studio/BurgQ"
 keywords:
   - quantum-computing
   - quantum-machine-learning

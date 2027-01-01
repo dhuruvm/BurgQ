@@ -22,9 +22,16 @@ def test_all_themes_render_banners_and_swatches() -> None:
     assert len(THEME_ORDER) == 6
     for name in THEME_ORDER:
         th = get_theme(name)
+        o_banner = render_banner(th, art="auto", ascii_only=False, color=True)
+        i_banner = render_banner(th, art="icon", ascii_only=False, color=True)
+        w_banner = render_banner(th, art="wordmark", ascii_only=False, color=True)
         g_banner = render_banner(th, art="gemini", ascii_only=False, color=True)
         n_banner = render_banner(th, art="network", ascii_only=False, color=True)
         sw = theme_swatch(th, ascii_only=False, color=True, width=16)
+        assert len(o_banner.splitlines()) >= 18
+        assert "Obscuro Studio" in o_banner
+        assert len(i_banner.splitlines()) >= 14
+        assert len(w_banner.splitlines()) >= 6
         assert len(g_banner.splitlines()) >= 6
         assert len(n_banner.splitlines()) >= 12
         assert "\x1b[38;2;" in sw
@@ -35,6 +42,10 @@ def test_ascii_no_color_strict_7bit_output() -> None:
     for args in (
         ["--ascii", "--no-color", "themes"],
         ["--ascii", "--no-color", "banner", "--style", "both"],
+        ["--ascii", "--no-color", "banner", "--style", "burgq"],
+        ["--ascii", "--no-color", "banner", "--style", "wordmark"],
+        ["--ascii", "--no-color", "icon"],
+        ["--ascii", "--no-color", "icon", "--mini"],
         ["--ascii", "--no-color", "circuit", "--qubits", "4", "--layers", "1"],
         ["--ascii", "--no-color", "info"],
         ["--ascii", "--no-color", "doctor"],
@@ -46,6 +57,8 @@ def test_ascii_no_color_strict_7bit_output() -> None:
         assert res.exit_code == 0, f"{args} failed:\n{res.output}"
         assert res.output.isascii(), f"Non-ASCII found in output of {args}"
         assert "\x1b" not in res.output, f"ANSI escape found in --no-color output of {args}"
+        if "info" in args or "doctor" in args or "memory" in args or "burgq" in args:
+            assert "Obscuro Studio" in res.output
 
 
 def test_render_circuit_ascii_covers_single_and_two_qubit_gates() -> None:

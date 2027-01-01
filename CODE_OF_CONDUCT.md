@@ -28,7 +28,7 @@ Project maintainers are responsible for clarifying and enforcing these standards
 
 ## Enforcement
 
-Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the project maintainer via GitHub Issues or direct contact on [github.com/dhuruvm/BurgQ](https://github.com/dhuruvm/BurgQ). All complaints will be reviewed and investigated promptly and fairly.
+Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the project maintainer via GitHub Issues or direct contact on [github.com/Obscuro-Studio/BurgQ](https://github.com/Obscuro-Studio/BurgQ). All complaints will be reviewed and investigated promptly and fairly.
 
 ## Attribution
 

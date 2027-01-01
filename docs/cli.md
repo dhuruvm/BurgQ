@@ -1,15 +1,17 @@
 # CLI Reference
 
-BURG Q exposes the interactive multi-theme **`burgq` Studio CLI** (`python/burgq/cli.py` + `python/burgq/tui.py`) with 24-bit TrueColor RGB gradients, two procedural ASCII/ANSI banner modes, 6 harmonized color schemes, matched Unicode and pure 7-bit ASCII icons, color-coded multi-wire quantum circuit diagrams, and 14 subcommands.
+**Obscuro Studio** ships the interactive multi-theme **`burgq` Studio CLI** (`python/burgq/cli.py` + `python/burgq/tui.py` + `python/burgq/brand.py`) featuring the official pixel-art **BurgQ bug icon and framed wordmark banner** (Unicode half-blocks & pure 7-bit ASCII), 24-bit TrueColor RGB gradients, 6 harmonized color schemes, color-coded multi-wire quantum circuit diagrams, and 18+ subcommands.
 
 ## Global Visual Options
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--theme` | `nebula` (or `$BURG_Q_THEME`) | Color scheme: `nebula`, `republic`, `cryo`, `amber_lab`, `phosphor`, `plasma` |
-| `--art` | `auto` | Banner style: `auto`, `gemini` (3D gradient `> BURG Q`), or `network` (`HYBRID / QUANTUM / STATES` + halftone Bloch sphere) |
+| `--theme` | `nebula` (or `$BURG_Q_THEME`) | Color scheme: `nebula`, `republic` (signature white-on-black), `cryo`, `amber_lab`, `phosphor`, `plasma` |
+| `--art` | `auto` | Banner style: `auto`, `burgq` (official bug + framed wordmark), `icon`, `wordmark`, `gemini`, `network` |
 | `--ascii` | `False` | Use pure 7-bit ASCII icons, borders, and banners (auto-enabled if terminal encoding cannot display Unicode) |
 | `--no-color` | `False` | Disable ANSI 24-bit color escapes (also honors `NO_COLOR` and `TERM=dumb`) |
+
+Use `burgq icon` (`--mini` for the compact 14-column emblem) or `/icon [full|mini]` inside the Studio REPL to render the standalone pixel-art bug icon.
 
 ## Interactive Studio REPL (`burgq` / `burgq shell`)
 

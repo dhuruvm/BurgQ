@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| `0.2.x` | Yes |
-| `0.1.x` | Security fixes via upgrade to `0.2.x` |
+| `3.0.x` | Yes |
+| `2.0.x` | Security fixes via upgrade to `3.0.x` |
 
 ## Cloud Quantum Credentials
 
@@ -20,4 +20,4 @@
 
 ## Reporting a Vulnerability
 
-Please report suspected security vulnerabilities responsibly via GitHub's private Security Advisory feature on [github.com/dhuruvm/BurgQ/security](https://github.com/dhuruvm/BurgQ/security). Do not open public issues for active security vulnerabilities.
+Please report suspected security vulnerabilities responsibly via GitHub's private Security Advisory feature on [github.com/Obscuro-Studio/BurgQ/security](https://github.com/Obscuro-Studio/BurgQ/security). Do not open public issues for active security vulnerabilities.

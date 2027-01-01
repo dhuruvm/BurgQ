@@ -12,7 +12,7 @@ This guide takes you from a fresh clone of **BURG Q** to verified simulation, hy
 ## 1. Clone & Bootstrap (Recommended)
 
 ```bash
-git clone https://github.com/dhuruvm/BurgQ.git
+git clone https://github.com/Obscuro-Studio/BurgQ.git
 cd BurgQ
 ```
 

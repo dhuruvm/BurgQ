@@ -20,10 +20,10 @@ members = [
 version = "3.0.0"
 edition = "2021"
 license = "MIT"
-authors = ["Dhuruv M"]
+authors = ["Obscuro Studio"]
 description = "BURG Q — Industrial Hybrid Quantum-Classical AI, VLM, Agentic & FTQC/QEC Framework (Python, Rust, Q#)"
-repository = "https://github.com/dhuruvm/BurgQ"
-homepage = "https://github.com/dhuruvm/BurgQ"
+repository = "https://github.com/Obscuro-Studio/BurgQ"
+homepage = "https://github.com/Obscuro-Studio/BurgQ"
 
 [workspace.dependencies]
 num-complex = { version = "0.4", features = ["serde"] }

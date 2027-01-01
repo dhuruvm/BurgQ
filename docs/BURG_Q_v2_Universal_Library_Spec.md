@@ -1,7 +1,7 @@
 # BURG Q `v2.0.0` — Universal AI & Hybrid Quantum Library Launch Specification
 
 - **Document Status:** Official `v2.0.0` Architecture, Packaging & Launch Blueprint
-- **Baseline Release:** `BURG Q v1.0.0` (`main` @ `29ea26a`, annotated tag `v1.0.0`, live at `https://github.com/dhuruvm/BurgQ`)
+- **Baseline Release:** `BURG Q v1.0.0` (`main` @ `29ea26a`, annotated tag `v1.0.0`, live at `https://github.com/Obscuro-Studio/BurgQ`)
 - **Primary Target:** Launch **`pip install burgq`** as a universal, multi-framework AI & hybrid quantum–classical training library combining **Unsloth-class fast quantized LLM fine-tuning**, **NVIDIA NeMo-class declarative recipes, post-training alignment, & distributed scale**, **multi-ML-framework interoperability (PyTorch, JAX/Flax, Keras 3, ONNX)**, and **BURG Q's authentic Rust + GPU + Q# / QPU quantum engine**.
 - **Date:** 2026-12-30
 
