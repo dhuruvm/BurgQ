@@ -22,7 +22,7 @@ class BarrenPlateauMonitor:
         self.var_history: list[float] = []
 
     def update(self, q_params: list[torch.nn.Parameter]) -> dict[str, Any]:
-        grads = [p.grad.detach().reshape(-1).double() for p in q_params if p.grad is not None]
+        grads = [p.grad.detach().cpu().reshape(-1).double() for p in q_params if p.grad is not None]
         if not grads:
             return {"norm": 0.0, "variance": 0.0, "warning": False}
         cat = torch.cat(grads)
@@ -127,17 +127,17 @@ class QuantumNaturalGradientOptimizer:
                     stacklevel=2,
                 )
                 continue
-            f_mat = torch.tensor(f_raw, dtype=torch.float64, device=ql.weights.device)
+            f_mat = torch.tensor(f_raw, dtype=torch.float64, device="cpu")
             lid = id(ql)
             if lid in self._metric_ema:
                 f_mat = self.ema_decay * self._metric_ema[lid] + (1.0 - self.ema_decay) * f_mat
             self._metric_ema[lid] = f_mat
-            eye = torch.eye(f_mat.shape[0], dtype=torch.float64, device=ql.weights.device)
-            g = ql.weights.grad.detach().double()
+            eye = torch.eye(f_mat.shape[0], dtype=torch.float64, device="cpu")
+            g = ql.weights.grad.detach().cpu().double()
             try:
                 g_nat = torch.linalg.solve(f_mat + self.damping * eye, g)
                 if torch.isfinite(g_nat).all():
-                    ql.weights.grad.copy_(g_nat.to(dtype=ql.weights.dtype))
+                    ql.weights.grad.copy_(g_nat.to(device=ql.weights.device, dtype=ql.weights.dtype))
             except Exception as exc:
                 warnings.warn(
                     f"QNG linear solve failed ({exc}); keeping raw gradient for Adam step.",
@@ -147,7 +147,7 @@ class QuantumNaturalGradientOptimizer:
                 continue
 
     def step(self) -> dict[str, Any]:
-        c_grads = [p.grad.detach().reshape(-1).double() for p in self.classical_params if p.grad is not None]
+        c_grads = [p.grad.detach().cpu().reshape(-1).double() for p in self.classical_params if p.grad is not None]
         c_norm = float(torch.linalg.vector_norm(torch.cat(c_grads)).item()) if c_grads else 0.0
         bp = self.bp_monitor.update(self.quantum_params)
 
@@ -229,7 +229,7 @@ class HybridOptimizer:
         self.inner.zero_grad(set_to_none=True)
 
     def step(self) -> dict[str, Any]:
-        c_grads = [p.grad.detach().reshape(-1).double() for p in self.classical_params if p.grad is not None]
+        c_grads = [p.grad.detach().cpu().reshape(-1).double() for p in self.classical_params if p.grad is not None]
         c_norm = float(torch.linalg.vector_norm(torch.cat(c_grads)).item()) if c_grads else 0.0
         bp = self.bp_monitor.update(self.quantum_params)
 

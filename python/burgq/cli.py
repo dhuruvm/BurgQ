@@ -333,7 +333,7 @@ def _render_jobs_card(session: StudioSession, jobs: list[dict[str, Any]], db_pat
             fg(th.muted_rgb, f"No cloud QPU jobs recorded in ledger: {db_path}", c),
             fg(th.muted_rgb, "Jobs submitted via IBMQuantumBackend / AzureQuantumBackend appear here.", c),
         ]
-        return render_panel(f"{ic.hardware} BURG Q Job Ledger", lines, th, ascii_only=session.ascii_only, color=c)
+        return render_panel(f"{ic.backend} BURG Q Job Ledger", lines, th, ascii_only=session.ascii_only, color=c)
     rows = [
         [
             str(j.get("job_id", ""))[:18],

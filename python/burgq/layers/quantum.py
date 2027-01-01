@@ -206,8 +206,8 @@ def _ensure_custom_op_registered() -> bool:
         seed: int,
     ) -> torch.Tensor:
         layer_ref = _LAYER_REGISTRY[layer_handle]
-        x_cpu = x_2d.detach().to(device="cpu", dtype=torch.float64).contiguous()
-        w_cpu = weights.detach().to(device="cpu", dtype=torch.float64).contiguous()
+        x_cpu = x_2d.detach().cpu().to(dtype=torch.float64).contiguous()
+        w_cpu = weights.detach().cpu().to(dtype=torch.float64).contiguous()
         layer_ref._last_x_angles = x_cpu.detach().clone()
         out_cpu, fwd_circs, tot_shots, t_us, depth, two_q = _exec_forward_numpy_or_backend(
             layer_ref, x_cpu, w_cpu, seed
@@ -238,9 +238,9 @@ def _ensure_custom_op_registered() -> bool:
         compute_input_grad: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         layer_ref = _LAYER_REGISTRY[layer_handle]
-        x_cpu = x_2d.detach().to(device="cpu", dtype=torch.float64).contiguous()
-        w_cpu = weights.detach().to(device="cpu", dtype=torch.float64).contiguous()
-        go_cpu = grad_output.detach().to(device="cpu", dtype=torch.float64).contiguous()
+        x_cpu = x_2d.detach().cpu().to(dtype=torch.float64).contiguous()
+        w_cpu = weights.detach().cpu().to(dtype=torch.float64).contiguous()
+        go_cpu = grad_output.detach().cpu().to(dtype=torch.float64).contiguous()
         grad_w_cpu, grad_x_cpu, bwd_circs, tot_shots, t_us = _exec_vjp_numpy_or_backend(
             layer_ref, x_cpu, w_cpu, go_cpu, compute_input_grad, seed
         )
@@ -299,8 +299,8 @@ class _QuantumAutogradFunction(torch.autograd.Function):
     ) -> torch.Tensor:
         orig_dtype = x_2d.dtype
         orig_device = x_2d.device
-        x_cpu = x_2d.detach().to(device="cpu", dtype=torch.float64).contiguous()
-        w_cpu = weights.detach().to(device="cpu", dtype=torch.float64).contiguous()
+        x_cpu = x_2d.detach().cpu().to(dtype=torch.float64).contiguous()
+        w_cpu = weights.detach().cpu().to(dtype=torch.float64).contiguous()
         seed = layer_ref._next_seed()
         layer_ref._last_x_angles = x_cpu.detach().clone()
 
@@ -322,7 +322,7 @@ class _QuantumAutogradFunction(torch.autograd.Function):
         x_cpu, w_cpu = ctx.saved_tensors
         layer_ref: QuantumLayer = ctx.layer_ref
         compute_input_grad = bool(ctx.needs_input_grad[0])
-        go_cpu = grad_output.detach().to(device="cpu", dtype=torch.float64).contiguous()
+        go_cpu = grad_output.detach().cpu().to(dtype=torch.float64).contiguous()
         grad_w_cpu, grad_x_cpu, bwd_circs, tot_shots, t_us = _exec_vjp_numpy_or_backend(
             layer_ref, x_cpu, w_cpu, go_cpu, compute_input_grad, ctx.seed
         )
@@ -570,7 +570,7 @@ class QuantumLayer(nn.Module):
             )  # type: ignore[attr-defined]
             if not torch.compiler.is_compiling():
                 if self.training:
-                    self._last_x_angles = x_angles.detach().to(device="cpu", dtype=torch.float64)
+                    self._last_x_angles = x_angles.detach().cpu().to(dtype=torch.float64)
                 self.execution_tracker.record_forward(
                     circuits=int(x_angles.shape[0]),
                     shots=0,
