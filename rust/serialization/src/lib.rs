@@ -521,7 +521,7 @@ fn f16_bits_to_f32(h: u16) -> f32 {
         }
         // IEEE-754 binary16 subnormal: (-1)^s * mant * 2^-24
         let val = (mant as f32) * f32::from_bits(0x3380_0000);
-        return if sign != 0 { -val } else { val };
+        if sign != 0 { -val } else { val }
     } else if exp == 31 {
         f32::from_bits(sign | 0x7F80_0000 | (mant << 13))
     } else {
