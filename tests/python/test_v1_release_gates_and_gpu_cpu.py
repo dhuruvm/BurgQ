@@ -79,7 +79,7 @@ def _build_all_20_gates_circuit() -> _burgq_core.CircuitSpec:
 
 
 def test_v1_version_and_core_limits() -> None:
-    assert bq.__version__ == "3.0.1"
+    assert bq.__version__ == "3.0.2"
     info = _burgq_core.rust_core_info()
     assert info["crate_version"].startswith("3.0.")
     assert int(info["crate_count"]) == 13

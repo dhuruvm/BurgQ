@@ -2,6 +2,14 @@
 
 All notable changes to **BURG Q** are documented in this file. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [3.0.2] — 2027-01-01
+
+### Fixed
+- **Critical `f16_bits_to_f32` Subnormal Bug in Rust GGML Quantizer (`burgq-serialization`):**
+  - Fixed an off-by-one exponent initialization (`let mut e = -1i32;`) that decoded every IEEE-754 binary16 subnormal value (`< 6.1e-5`) at **0.5x** its true value.
+  - For 4B+ Transformer matrices (`std ~ 0.01`), `Q4_K_M`/`Q5_K_M`/`Q6_K`/`Q8_0` super-block scales fell into the subnormal range, doubling quantized scales while leaving `dmin` at `1x` and injecting a large positive weight bias that collapsed Ollama/llama.cpp output.
+  - Replaced with exact IEEE-754 binary16 subnormal decoding (`mant * 2^-24`) and added unit tests verifying exact subnormal roundtrips and `> 0.99` `Q4_K_M` correlation on `std = 0.01` weights.
+
 ## [3.0.1] — 2027-01-01
 
 ### Fixed & Improved

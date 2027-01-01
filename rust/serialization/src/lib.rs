@@ -519,15 +519,9 @@ fn f16_bits_to_f32(h: u16) -> f32 {
         if mant == 0 {
             return f32::from_bits(sign);
         }
-        let mut e = -1i32;
-        let mut m = mant;
-        while (m & 0x0400) == 0 {
-            m <<= 1;
-            e -= 1;
-        }
-        let f_exp = ((e + 1 + 127 - 15) as u32) << 23;
-        let f_mant = (m & 0x03FF) << 13;
-        f32::from_bits(sign | f_exp | f_mant)
+        // IEEE-754 binary16 subnormal: (-1)^s * mant * 2^-24
+        let val = (mant as f32) * f32::from_bits(0x3380_0000);
+        return if sign != 0 { -val } else { val };
     } else if exp == 31 {
         f32::from_bits(sign | 0x7F80_0000 | (mant << 13))
     } else {
@@ -884,5 +878,72 @@ mod tests {
         assert_eq!((t5, b_q5.len()), (13, 2 * 176));
         assert_eq!((t6, b_q6.len()), (14, 2 * 210));
         assert_eq!((t8, b_q8.len()), (8, 16 * 34));
+    }
+
+    #[test]
+    fn test_f16_subnormal_and_small_weight_q4k_accuracy() {
+        for &bits in &[0x0001u16, 0x0200, 0x03FF, 0x0400, 0x8200] {
+            let v = f16_bits_to_f32(bits);
+            assert_eq!(f32_to_f16_bits(v), bits, "roundtrip failed for f16 bits {bits:#06x}");
+        }
+        // Small 4B-scale deterministic pseudo-Gaussian weights (std ~ 0.01)
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut data = Vec::with_capacity(512);
+        for _ in 0..512 {
+            let mut sum = 0.0f32;
+            for _ in 0..12 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                sum += ((state >> 40) as f32) / ((1u32 << 24) as f32);
+            }
+            data.push((sum - 6.0) * 0.01);
+        }
+        let (bytes, tid) = quantize_ggml_f32(&data, "q4_k_m").unwrap();
+        assert_eq!((tid, bytes.len()), (12, 2 * 144));
+        let mut decoded = [0.0f32; 512];
+        for sb in 0..2 {
+            let o = sb * 144;
+            let d = f16_bits_to_f32(u16::from_le_bytes([bytes[o], bytes[o + 1]]));
+            let dmin = f16_bits_to_f32(u16::from_le_bytes([bytes[o + 2], bytes[o + 3]]));
+            let sc = &bytes[o + 4..o + 16];
+            let qs = &bytes[o + 16..o + 144];
+            let get_sm = |j: usize| -> (f32, f32) {
+                if j < 4 {
+                    ((sc[j] & 63) as f32, (sc[j + 4] & 63) as f32)
+                } else {
+                    (
+                        ((sc[j + 4] & 0x0F) | ((sc[j - 4] >> 6) << 4)) as f32,
+                        ((sc[j + 4] >> 4) | ((sc[j] >> 6) << 4)) as f32,
+                    )
+                }
+            };
+            for g in 0..4 {
+                let (s0, m0) = get_sm(2 * g);
+                let (s1, m1) = get_sm(2 * g + 1);
+                let d1 = d * s0;
+                let min1 = dmin * m0;
+                let d2 = d * s1;
+                let min2 = dmin * m1;
+                for l in 0..32 {
+                    let qv = qs[g * 32 + l];
+                    decoded[sb * 256 + g * 64 + l] = d1 * ((qv & 0x0F) as f32) - min1;
+                    decoded[sb * 256 + g * 64 + 32 + l] = d2 * ((qv >> 4) as f32) - min2;
+                }
+            }
+        }
+        let in_mean: f32 = data.iter().sum::<f32>() / 512.0;
+        let out_mean: f32 = decoded.iter().sum::<f32>() / 512.0;
+        assert!((out_mean - in_mean).abs() < 1e-3, "mean drift too large: in={in_mean}, out={out_mean}");
+        let mut cov = 0.0f64;
+        let mut vx = 0.0f64;
+        let mut vy = 0.0f64;
+        for i in 0..512 {
+            let dx = (data[i] - in_mean) as f64;
+            let dy = (decoded[i] - out_mean) as f64;
+            cov += dx * dy;
+            vx += dx * dx;
+            vy += dy * dy;
+        }
+        let corr = cov / (vx.sqrt() * vy.sqrt());
+        assert!(corr > 0.99, "Q4_K correlation too low on std=0.01 weights: {corr}");
     }
 }
