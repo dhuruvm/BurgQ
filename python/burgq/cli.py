@@ -10,11 +10,6 @@ from typing import Any
 
 import click
 
-from burgq.backends import AzureQuantumBackend, IBMQuantumBackend, get_backend, list_backends
-from burgq.compiler import build_circuit_spec, compile_circuit
-from burgq.config import ProvenanceRecord
-from burgq.training.checkpoints import inspect_checkpoint
-from burgq.training.gradients import verify_layer_gradients
 from burgq.brand import GITHUB_REPO_URL, PUBLISHER
 from burgq.tui import (
     THEME_ORDER,
@@ -96,18 +91,35 @@ def _memory_budget_safe() -> float:
         return 2048.0
 
 
+def _env_pills(session: StudioSession) -> str:
+    th = session.theme
+    ic = session.icons
+    c = session.color
+    ri = _rust_info_safe()
+    rust_pill = fg_bold(th.success_rgb, f"{ic.ok} Rust {ri.get('crate_count', 13)} crates (v{ri.get('crate_version', '3.0.1')})", c)
+    try:
+        import torch
+
+        dev = f"CUDA {torch.cuda.get_device_name(0)}" if torch.cuda.is_available() else "CPU"
+        torch_pill = fg_bold(th.success_rgb, f"{ic.ok} PyTorch {torch.__version__.split('+')[0]} ({dev})", c)
+    except ImportError:
+        torch_pill = fg(th.muted_rgb, f"{ic.bullet} PyTorch optional (pip install \"burgq[torch]\")", c)
+    return f"{rust_pill}   {ic.bullet}   {torch_pill}"
+
+
 def _render_tips(session: StudioSession) -> str:
     th = session.theme
     ic = session.icons
     c = session.color
-    return "\n".join(
-        [
-            fg_bold(th.primary_rgb, "Tips for getting started:", c),
-            f"  1. {fg(th.accent_rgb, '/help', c)} for all commands, or press {fg(th.secondary_rgb, 'Tab', c)} to autocomplete.",
-            f"  2. Try {fg(th.accent_rgb, '/circuit', c)}, {fg(th.accent_rgb, '/simulate', c)}, or {fg(th.accent_rgb, '/train moons 10', c)} live.",
-            f"  3. Run {fg(th.accent_rgb, '/theme', c)} (or {fg(th.secondary_rgb, 'Ctrl+T', c)}) to switch palettes {ic.bullet} {fg(th.accent_rgb, '/icon', c)} emblem {ic.bullet} {fg(th.accent_rgb, '/art wordmark', c)}.",
-        ]
-    )
+    lines = [
+        _env_pills(session),
+        "",
+        fg_bold(th.primary_rgb, "Quickstart & Studio Commands:", c),
+        f"  1. {fg(th.accent_rgb, 'burgq doctor', c)} / {fg(th.accent_rgb, 'burgq info', c)}     Verify Rust core, GPU/PyTorch, Q#, & credentials.",
+        f"  2. {fg(th.accent_rgb, 'burgq simulate --pretty', c)}     Run a live Rust quantum circuit & expectation bar chart.",
+        f"  3. {fg(th.accent_rgb, '/help', c)} or {fg(th.secondary_rgb, 'Tab', c)} inside Studio    {ic.bullet} {fg(th.accent_rgb, '/theme', c)} ({fg(th.secondary_rgb, 'Ctrl+T', c)}) {ic.bullet} {fg(th.accent_rgb, '/icon', c)} {ic.bullet} {fg(th.accent_rgb, '/art wordmark', c)}",
+    ]
+    return render_panel(f"{ic.spark} {PUBLISHER} {ic.bullet} BURG Q Studio", lines, th, ascii_only=session.ascii_only, color=c)
 
 
 def _render_welcome(session: StudioSession) -> None:
@@ -163,6 +175,9 @@ def _render_info_card(session: StudioSession, data: dict[str, Any]) -> str:
 
 
 def _collect_doctor_checks() -> tuple[bool, dict[str, dict[str, object]]]:
+    from burgq.backends import AzureQuantumBackend, IBMQuantumBackend, get_backend
+    from burgq.compiler import build_circuit_spec
+
     checks: dict[str, dict[str, object]] = {}
 
     try:
@@ -181,27 +196,54 @@ def _collect_doctor_checks() -> tuple[bool, dict[str, dict[str, object]]]:
         checks["rust_simulator"] = {"ok": False, "error": str(exc)}
 
     try:
+        import torch
+
+        dev = f"CUDA ({torch.cuda.get_device_name(0)})" if torch.cuda.is_available() else "CPU"
+        checks["pytorch"] = {"ok": True, "optional": True, "detail": f"v{torch.__version__.split('+')[0]} | {dev}"}
+    except ImportError:
+        checks["pytorch"] = {
+            "ok": True,
+            "optional": True,
+            "installed": False,
+            "detail": 'Not installed (optional: pip install "burgq[torch]")',
+        }
+
+    try:
         c = build_circuit_spec("variational", qubits=2, n_layers=1)
         q_res = get_backend("qsharp").execute_batch_forward(c, [[0.2, -0.3]], [0.1] * c.num_weights, shots=None)
-        checks["qsharp_simulator"] = {"ok": True, "sample_output": q_res.expectations[0]}
+        checks["qsharp_simulator"] = {"ok": True, "optional": True, "sample_output": q_res.expectations[0]}
     except Exception as exc:
-        checks["qsharp_simulator"] = {"ok": False, "error": str(exc)}
+        is_missing = "not installed" in str(exc).lower()
+        checks["qsharp_simulator"] = {
+            "ok": is_missing,
+            "optional": True,
+            "installed": not is_missing,
+            "detail": 'Not installed (optional: pip install "burgq[qsharp]")' if is_missing else str(exc),
+            "error": str(exc),
+        }
 
     try:
         from burgq.backends.qsharp_backend import QSharpBackend
 
         c = build_circuit_spec("variational", qubits=2, n_layers=1)
         ir = QSharpBackend().compile_qir(c, [0.2, -0.3], [0.1] * c.num_weights, target_profile="base")
-        checks["qir_compiler"] = {"ok": "__quantum__qis__" in ir, "ir_bytes": len(ir.encode("utf-8"))}
+        checks["qir_compiler"] = {"ok": "__quantum__qis__" in ir, "optional": True, "ir_bytes": len(ir.encode("utf-8"))}
     except Exception as exc:
-        checks["qir_compiler"] = {"ok": False, "error": str(exc)}
+        is_missing = "not installed" in str(exc).lower()
+        checks["qir_compiler"] = {
+            "ok": is_missing,
+            "optional": True,
+            "installed": not is_missing,
+            "detail": 'Not installed (optional: pip install "burgq[qsharp]")' if is_missing else str(exc),
+            "error": str(exc),
+        }
 
     ibm_auth = IBMQuantumBackend().check_credentials()
     azure_auth = AzureQuantumBackend().check_credentials()
     checks["ibm_credentials"] = {"ok": True, **ibm_auth.to_dict()}
     checks["azure_credentials"] = {"ok": True, **azure_auth.to_dict()}
 
-    all_ok = all(bool(v["ok"]) for k, v in checks.items() if k not in ("ibm_credentials", "azure_credentials"))
+    all_ok = bool(checks["rust_core"]["ok"]) and bool(checks["rust_simulator"]["ok"])
     return all_ok, checks
 
 
@@ -215,11 +257,16 @@ def _render_doctor_card(session: StudioSession, all_ok: bool, checks: dict[str, 
             auth = bool(detail.get("authenticated"))
             status = fg_bold(th.success_rgb, f"{ic.ok} AUTH", c) if auth else fg_bold(th.warning_rgb, f"{ic.warn} OFFLINE", c)
             summary = "Authenticated" if auth else "No credentials (honestly blocked for live QPU)"
+        elif detail.get("optional") and detail.get("installed") is False:
+            status = fg(th.muted_rgb, f"{ic.bullet} OPTIONAL", c)
+            summary = str(detail.get("detail", "Optional extra not installed"))
         elif detail["ok"]:
             status = fg_bold(th.success_rgb, f"{ic.ok} PASS", c)
             if name == "rust_core":
                 d = detail["details"]
                 summary = f"v{d['crate_version']} | {d.get('crate_count', 13)} crates | {d['rayon_threads']} threads | SV {d['max_simulator_qubits']}q"  # type: ignore[index]
+            elif name == "pytorch":
+                summary = str(detail.get("detail", "Installed"))
             elif name == "qir_compiler":
                 summary = f"Base Profile LLVM IR ({detail['ir_bytes']} bytes)"
             else:
@@ -284,6 +331,8 @@ def _render_memory_card(session: StudioSession, stats: dict[str, Any], sizing: l
 
 
 def _render_circuit_card(session: StudioSession, circuit: str, qubits: int, layers: int) -> str:
+    from burgq.compiler import build_circuit_spec, compile_circuit
+
     th = session.theme
     ic = session.icons
     c = session.color
@@ -369,7 +418,7 @@ def _render_jobs_card(session: StudioSession, jobs: list[dict[str, Any]], db_pat
     lines = render_table(["Job ID", "Provider", "Target", "Shots", "Status"], rows, th, ascii_only=session.ascii_only, color=c)
     lines.append("")
     lines.append(fg(th.muted_rgb, f"Ledger DB: {db_path}", c))
-    return render_panel(f"{ic.hardware} BURG Q Job Ledger", lines, th, ascii_only=session.ascii_only, color=c)
+    return render_panel(f"{ic.backend} BURG Q Job Ledger", lines, th, ascii_only=session.ascii_only, color=c)
 
 
 def _run_train_with_ui(
@@ -550,6 +599,8 @@ def _handle_slash_command(session: StudioSession, raw: str) -> bool:
                 click.echo(fg(th.success_rgb, f"{ic.ok} Updated: qubits={session.qubits}, layers={session.layers}, circuit={session.circuit}, backend={session.backend}, shots={session.shots}", c))
         elif cmd == "/info":
             from burgq import __version__
+            from burgq.backends import list_backends
+            from burgq.config import ProvenanceRecord
 
             prov = ProvenanceRecord.capture()
             data = {"framework": "BURG Q", "version": __version__, "backends": list_backends(), "provenance": prov.to_dict()}
@@ -586,6 +637,9 @@ def _handle_slash_command(session: StudioSession, raw: str) -> bool:
             nl = int(args[2]) if len(args) >= 3 else session.layers
             click.echo(_render_circuit_card(session, tpl, nq, nl))
         elif cmd == "/simulate":
+            from burgq.backends import get_backend
+            from burgq.compiler import build_circuit_spec
+
             shots = int(args[0]) if args else session.shots
             spec = build_circuit_spec(session.circuit, qubits=session.qubits, n_layers=session.layers)
             bk = get_backend(session.backend)
@@ -595,6 +649,7 @@ def _handle_slash_command(session: StudioSession, raw: str) -> bool:
             click.echo(_render_simulate_card(session, res, spec))
         elif cmd == "/verify-gradients":
             from burgq.layers import QuantumLayer
+            from burgq.training.gradients import verify_layer_gradients
 
             grad_m = "adjoint" if session.gradient == "auto" else session.gradient
             layer = QuantumLayer(
@@ -608,6 +663,8 @@ def _handle_slash_command(session: StudioSession, raw: str) -> bool:
             rep = verify_layer_gradients(layer, atol=1e-5)
             click.echo(_render_grad_card(session, rep))
         elif cmd == "/compile":
+            from burgq.compiler import build_circuit_spec, compile_circuit
+
             fmt = args[0].lower() if args else "mlir"
             spec = build_circuit_spec(session.circuit, qubits=session.qubits, n_layers=session.layers)
             art = compile_circuit(spec, gradient_method=session.gradient, backend_name=session.backend)
@@ -615,6 +672,7 @@ def _handle_slash_command(session: StudioSession, raw: str) -> bool:
             click.echo(render_panel(f"{ic.circuit} Compiled {fmt.upper()}", raw_ir.splitlines()[:32], th, ascii_only=session.ascii_only, color=c))
         elif cmd == "/qir":
             from burgq.backends.qsharp_backend import QSharpBackend
+            from burgq.compiler import build_circuit_spec
 
             profile = args[0].lower() if args else "base"
             spec = build_circuit_spec(session.circuit, qubits=session.qubits, n_layers=session.layers)
@@ -647,6 +705,7 @@ def run_interactive_shell(session: StudioSession) -> None:
 
 
 @click.group(invoke_without_command=True)
+@click.version_option(package_name="burgq", prog_name="BURG Q (Obscuro Studio)")
 @click.option("--theme", type=click.Choice(THEME_ORDER, case_sensitive=False), default=None, help="Color scheme for banners, icons, and panels.")
 @click.option("--art", type=click.Choice(["auto", "burgq", "icon", "wordmark", "gemini", "network"], case_sensitive=False), default="auto", help="Banner artwork style.")
 @click.option("--ascii", "ascii_only", is_flag=True, help="Use pure 7-bit ASCII icons, borders, and banners.")
@@ -712,8 +771,11 @@ def circuit_cmd(ctx: click.Context, circuit_name: str, qubits: int, layers: int)
 @click.pass_context
 def info(ctx: click.Context, json_out: bool) -> None:
     """Show BURG Q runtime, Rust core, and Python package provenance."""
-    prov = ProvenanceRecord.capture()
     from burgq import __version__
+    from burgq.backends import list_backends
+    from burgq.config import ProvenanceRecord
+
+    prov = ProvenanceRecord.capture()
 
     data = {
         "framework": "BURG Q",
@@ -750,6 +812,8 @@ def doctor(ctx: click.Context, json_out: bool) -> None:
 @click.option("--format", "fmt", default="mlir", type=click.Choice(["mlir", "bhir", "openqasm3"]), show_default=True)
 def compile_cmd(circuit: str, qubits: int, layers: int, backend: str, gradient: str, fmt: str) -> None:
     """Compile and optimize a parameterized circuit template to MLIR, BHIR JSON, or OpenQASM 3.0."""
+    from burgq.compiler import build_circuit_spec, compile_circuit
+
     spec = build_circuit_spec(circuit, qubits=qubits, n_layers=layers)
     art = compile_circuit(spec, gradient_method=gradient, backend_name=backend)
     if fmt == "mlir":
@@ -771,6 +835,9 @@ def compile_cmd(circuit: str, qubits: int, layers: int, backend: str, gradient: 
 @click.pass_context
 def simulate(ctx: click.Context, circuit: str, qubits: int, layers: int, backend: str, shots: int | None, seed: int, pretty: bool) -> None:
     """Execute a circuit simulation and print expectation values & telemetry."""
+    from burgq.backends import get_backend
+    from burgq.compiler import build_circuit_spec
+
     spec = build_circuit_spec(circuit, qubits=qubits, n_layers=layers)
     bk = get_backend(backend)
     inputs = [[0.25 * (i + 1) for i in range(spec.num_inputs)]]
@@ -790,6 +857,7 @@ def simulate(ctx: click.Context, circuit: str, qubits: int, layers: int, backend
 def qir(circuit: str, qubits: int, layers: int, profile: str) -> None:
     """Compile a BURG Q circuit through Q# to authentic QIR LLVM IR."""
     from burgq.backends.qsharp_backend import QSharpBackend
+    from burgq.compiler import build_circuit_spec
 
     spec = build_circuit_spec(circuit, qubits=qubits, n_layers=layers)
     inputs = [0.2 * (i + 1) for i in range(spec.num_inputs)]
@@ -812,6 +880,7 @@ def verify_gradients_cmd(
 ) -> None:
     """Compare analytical quantum gradients against central finite differences."""
     from burgq.layers import QuantumLayer
+    from burgq.training.gradients import verify_layer_gradients
 
     layer = QuantumLayer(
         qubits=qubits,
@@ -920,6 +989,8 @@ def benchmark(output_dir: str, quick: bool) -> None:
 @click.pass_context
 def inspect_ckpt_cmd(ctx: click.Context, path: str, pretty: bool) -> None:
     """Cryptographically verify and inspect a BURG Q checkpoint file."""
+    from burgq.training.checkpoints import inspect_checkpoint
+
     info = inspect_checkpoint(path)
     if pretty:
         click.echo(_render_ckpt_card(_get_session(ctx), info))

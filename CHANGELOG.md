@@ -2,6 +2,16 @@
 
 All notable changes to **BURG Q** are documented in this file. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [3.0.1] — 2027-01-01
+
+### Fixed & Improved
+- **Zero-Torch Base CLI & `pip install burgq` Out-of-the-Box:**
+  - Removed eager top-level `import torch` from `burgq.config`, `burgq.backends.__init__`, and `burgq.cli` so `burgq --version`, `burgq doctor`, `burgq info`, `burgq banner`, `burgq icon`, `burgq themes`, `burgq simulate`, and `burgq memory` work cleanly in bare `pip install burgq` environments without `torch`.
+  - Added `@click.version_option` to `burgq` CLI and graceful `OPTIONAL` status rows in `burgq doctor` for `pytorch` and `qsharp`/`qir_compiler`.
+- **Modern Studio Welcome & PyPI Page Visuals:**
+  - Upgraded the `burgq` Studio welcome panel with live Rust/PyTorch environment pills and quickstart actions.
+  - Updated `README.md` banner, icon, and documentation links to absolute GitHub URLs + live PyPI badges so `https://pypi.org/project/burgq/` renders cleanly.
+
 ## [3.0.0] — 2027-01-01
 
 ### Added

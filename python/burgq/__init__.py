@@ -10,7 +10,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-__version__ = "3.0.0"
+__version__ = "3.0.1"
 
 _LAZY_SUBMODULES = {
     "_burgq_core",

@@ -1,34 +1,42 @@
 <div align="center">
-  <img src="assets/burgq-banner.png" alt="BURG Q by Obscuro Studio — Hybrid Quantum–Classical AI & FTQC Framework" width="100%" />
+  <img src="https://raw.githubusercontent.com/Obscuro-Studio/BurgQ/main/assets/burgq-banner.png" alt="BURG Q by Obscuro Studio — Hybrid Quantum–Classical AI & FTQC Framework" width="100%" />
 
   <p>
-    <img src="assets/burgq-icon.png" alt="BurgQ Icon" width="56" align="absmiddle" />
+    <img src="https://raw.githubusercontent.com/Obscuro-Studio/BurgQ/main/assets/burgq-icon.png" alt="BurgQ Icon" width="56" align="absmiddle" />
     &nbsp;&nbsp;<strong>Published by <a href="https://github.com/Obscuro-Studio">Obscuro Studio</a></strong>
   </p>
 
   <p>
-    <a href="https://github.com/Obscuro-Studio/BurgQ/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/release-v3.0.0-ffffff?style=flat-square&labelColor=000000" alt="Release v3.0.0" /></a>
+    <a href="https://pypi.org/project/burgq/"><img src="https://img.shields.io/pypi/v/burgq?style=flat-square&logo=pypi&logoColor=white&color=10b981" alt="PyPI" /></a>
+    <a href="https://pypi.org/project/burgq/"><img src="https://img.shields.io/pypi/dm/burgq?style=flat-square&logo=pypi&logoColor=white&color=0ea5e9" alt="PyPI Downloads" /></a>
+    <a href="https://github.com/Obscuro-Studio/BurgQ/releases/tag/v3.0.1"><img src="https://img.shields.io/badge/release-v3.0.1-ffffff?style=flat-square&labelColor=000000" alt="Release v3.0.1" /></a>
     <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-3776ab?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" /></a>
     <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-13%20crates-f97316?style=flat-square&logo=rust&logoColor=white" alt="Rust 13 Crates" /></a>
     <a href="https://learn.microsoft.com/azure/quantum/"><img src="https://img.shields.io/badge/Q%23%20%2F%20QIR-v1.7%20Base-818cf8?style=flat-square" alt="Q# and QIR v1.7" /></a>
     <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/PyTorch-2.3%2B-ee4c2c?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch 2.3+" /></a>
     <a href="https://github.com/Obscuro-Studio/BurgQ/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-GitHub%20Actions-10b981?style=flat-square&logo=githubactions&logoColor=white" alt="CI" /></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0ea5e9?style=flat-square" alt="MIT License" /></a>
+    <a href="https://github.com/Obscuro-Studio/BurgQ/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-0ea5e9?style=flat-square" alt="MIT License" /></a>
   </p>
 
   <p><strong>A modular, reproducible three-language framework for building, compiling, simulating, differentiating, adapting, and benchmarking hybrid quantum–classical neural networks.</strong></p>
 
   <p>
-    <a href="docs/quickstart.md">Quickstart</a> &#x2022;
-    <a href="docs/architecture.md">Architecture</a> &#x2022;
-    <a href="docs/api_reference.md">API Reference</a> &#x2022;
-    <a href="docs/cli.md">CLI</a> &#x2022;
-    <a href="benchmarks/results/latest_report.md">Benchmarks</a> &#x2022;
-    <a href="docs/BURG_MANTIS_REAL_TRAINING_REPORT.md">Burg Mantis 46M Report</a> &#x2022;
-    <a href="docs/BURG_Q_2027_2032_Quantum_AI_Vision.md">2027–2032 Vision</a> &#x2022;
-    <a href="CONTRIBUTING.md">Contributing</a>
+    <a href="https://github.com/Obscuro-Studio/BurgQ/blob/main/docs/quickstart.md">Quickstart</a> &#x2022;
+    <a href="https://github.com/Obscuro-Studio/BurgQ/blob/main/docs/architecture.md">Architecture</a> &#x2022;
+    <a href="https://github.com/Obscuro-Studio/BurgQ/blob/main/docs/api_reference.md">API Reference</a> &#x2022;
+    <a href="https://github.com/Obscuro-Studio/BurgQ/blob/main/docs/cli.md">CLI</a> &#x2022;
+    <a href="https://github.com/Obscuro-Studio/BurgQ/blob/main/benchmarks/results/latest_report.md">Benchmarks</a> &#x2022;
+    <a href="https://github.com/Obscuro-Studio/BurgQ/blob/main/docs/BURG_MANTIS_REAL_TRAINING_REPORT.md">Burg Mantis 46M Report</a> &#x2022;
+    <a href="https://github.com/Obscuro-Studio/BurgQ/blob/main/docs/BURG_Q_2027_2032_Quantum_AI_Vision.md">2027–2032 Vision</a> &#x2022;
+    <a href="https://github.com/Obscuro-Studio/BurgQ/blob/main/CONTRIBUTING.md">Contributing</a>
   </p>
 </div>
+
+```bash
+pip install burgq            # Zero-Torch Rust 13-crate quantum core + Studio CLI
+pip install "burgq[torch]"   # + PyTorch Hybrid/VLM/LLM/RLVR/QEC training
+pip install "burgq[all]"     # + Q#, Qiskit, IBM Quantum & full suite
+```
 
 ---
 
@@ -37,7 +45,7 @@
 
 ## Overview
 
-**BURG Q** (`v3.0.0`) is an industrial, PyPI-ready universal hybrid quantum–classical AI & FTQC training library uniting **Unsloth-class LLM/VLM fine-tuning** (`GatedDeltaNet-2` hybrid `3:1`, `DoRA`/`RSLoRA`/`QuantumLoRA`, `Mirage` vision tower + `[0..1000]` UI grounding), **NeMo/TRL-class post-training & declarative recipes** (`SFT`/`DPO`/`SimPO`/`ORPO`/`GRPO`/`GSPO`/`KTO`, zero-VRAM adapter-bypassed ref passes, deterministic RLVR verifiers), **agentic runtime (`MCP` JSON-RPC 2.0 + `SKILL.md` progressive disclosure + `ObscuraBrowserEnv`)**, **zero-pickle cryptographic export (`BQCKPT03` SHA-256 + Ed25519, streaming GGUF v3 `Q4_K_M`/`Q5_K_M`/`Q6_K`/`Q8_0`/`F16`/`F32`, `mmproj`, `SafeTensors` mmap)**, and a **13-crate zero-GIL Rust + Q# quantum engine** (`SV <= 26q`, `GPU SV <= 28q`, `DM <= 12q`, mixed-canonical `MPS <= 256q`, stabilizer `Clifford <= 4096q` with QEC Pauli-frame syndrome sampling):
+**BURG Q** (`v3.0.1`) is an industrial, PyPI-ready universal hybrid quantum–classical AI & FTQC training library uniting **Unsloth-class LLM/VLM fine-tuning** (`GatedDeltaNet-2` hybrid `3:1`, `DoRA`/`RSLoRA`/`QuantumLoRA`, `Mirage` vision tower + `[0..1000]` UI grounding), **NeMo/TRL-class post-training & declarative recipes** (`SFT`/`DPO`/`SimPO`/`ORPO`/`GRPO`/`GSPO`/`KTO`, zero-VRAM adapter-bypassed ref passes, deterministic RLVR verifiers), **agentic runtime (`MCP` JSON-RPC 2.0 + `SKILL.md` progressive disclosure + `ObscuraBrowserEnv`)**, **zero-pickle cryptographic export (`BQCKPT03` SHA-256 + Ed25519, streaming GGUF v3 `Q4_K_M`/`Q5_K_M`/`Q6_K`/`Q8_0`/`F16`/`F32`, `mmproj`, `SafeTensors` mmap)**, and a **13-crate zero-GIL Rust + Q# quantum engine** (`SV <= 26q`, `GPU SV <= 28q`, `DM <= 12q`, mixed-canonical `MPS <= 256q`, stabilizer `Clifford <= 4096q` with QEC Pauli-frame syndrome sampling):
 
 - **Python (`python/burgq/`)** — Lazy PyTorch-free core (`PEP 562`), `AMPOrchestrator` (auto `sm_75` T4 `fp16` master weights vs `sm_80+` `bf16`), `burgq.qec` (`rotated_surface` & `bivariate_bicycle_qldpc` neural decoders), `burgq.cutting` (exact gate cutting), `burgq.mitigation` (fractional ZNE, Pauli twirling, PEC, CDR), `burgq.upcycle` (function-preserving `HyperClone` width & `LlamaPro` depth), `burgq.vlm`, `burgq.agents`, `burgq.verifiers`, hardened `burgq.serve` (`401`/`413`/`429`/SSE/`/metrics`/vLLM entry point), `burgq.observability` (OTel `gen_ai.*` + `burgq.quantum.*`), `burgq.jax`, `burgq.keras`, and a 6-theme Studio CLI.
 - **Rust (`rust/`, `compiler/`, `backends/`)** — A **13-crate workspace** (`rustc 1.85.0`, `0` clippy warnings, `30/30` release tests) compiled via PyO3 (`_burgq_core` `abi3-py311`, `gil_used = false`) including **`burgq-gpu`** (cache-tiled contiguous SV forward/VJP), **`burgq-clifford`** (`<= 4096q` + QEC syndrome sampling), mixed-canonical **`burgq-mps`** (`<= 256q`), **`HnswIndex`** (`burgq-memory`), **`Ed25519` `BQCKPT03`** & **GGML K-quants** (`burgq-serialization`), bidirectional OpenQASM 3.0 parser, two-pass lookahead **SABRE**, and fractional folding.

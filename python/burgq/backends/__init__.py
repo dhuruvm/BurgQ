@@ -26,14 +26,30 @@ from burgq.backends.simulator import (
     NoisySimulatorBackend,
     RustSimulatorBackend,
 )
-from burgq.backends.torch_backend import (
-    RustMPSBackend,
-    TorchMPSBackend,
-    TorchNoisyBackend,
-    TorchStatevectorBackend,
-    resolve_torch_device,
-)
-from burgq.errors import BackendError
+from burgq.errors import BackendError, BackendUnavailableError
+
+try:
+    from burgq.backends.torch_backend import (
+        RustMPSBackend,
+        TorchMPSBackend,
+        TorchNoisyBackend,
+        TorchStatevectorBackend,
+        resolve_torch_device,
+    )
+    _TORCH_BACKEND_AVAILABLE = True
+except ImportError:
+    _TORCH_BACKEND_AVAILABLE = False
+
+    def _missing_torch(*_args: Any, **_kwargs: Any) -> Any:
+        raise BackendUnavailableError(
+            "PyTorch backends require the optional 'torch' extra. Install with: pip install \"burgq[torch]\""
+        )
+
+    RustMPSBackend = _missing_torch  # type: ignore[assignment,misc]
+    TorchMPSBackend = _missing_torch  # type: ignore[assignment,misc]
+    TorchNoisyBackend = _missing_torch  # type: ignore[assignment,misc]
+    TorchStatevectorBackend = _missing_torch  # type: ignore[assignment,misc]
+    resolve_torch_device = _missing_torch  # type: ignore[assignment,misc]
 
 _REGISTRY: dict[str, Callable[..., QuantumBackend]] = {
     "rust_simulator": lambda **kw: RustSimulatorBackend(**kw),

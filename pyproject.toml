@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "burgq"
-version = "3.0.0"
+version = "3.0.1"
 description = "BURG Q — Industrial Hybrid Quantum-Classical AI, VLM, Agentic & FTQC/QEC Library (Python, Rust, Q#)"
 readme = "README.md"
 license = { text = "MIT" }
