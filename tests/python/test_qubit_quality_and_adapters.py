@@ -115,4 +115,4 @@ def test_quantum_lora_freezes_base_preserves_step0_and_adapts() -> None:
     hist = trainer.fit((X_tr, y_tr), val_data=(X_te, y_te), epochs=10, batch_size=30)
     assert hist[-1].train_loss < hist[0].train_loss
     # Frozen base weights remain bit-exact unchanged
-    assert torch.equal(model[2].base_linear.weight.detach(), base_w)
+    assert torch.equal(model[2].base_linear.weight.detach().cpu(), base_w)

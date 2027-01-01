@@ -356,7 +356,7 @@ pub fn lower_to_parametric_qir(
     circuit.validate()?;
     let n = circuit.num_qubits;
     let mut out = String::new();
-    let _ = writeln!(out, "; BURG Q v1.0 Parametric QIR v1.7 Module: {}", circuit.name);
+    let _ = writeln!(out, "; BURG Q v{} Parametric QIR v1.7 Module: {}", env!("CARGO_PKG_VERSION"), circuit.name);
     let _ = writeln!(out, "%Result = type opaque");
     let _ = writeln!(out, "%Qubit = type opaque");
     let _ = writeln!(out);

@@ -2,9 +2,9 @@
   <img src="assets/burgq-banner.svg" alt="BURG Q — Hybrid Quantum–Classical AI Training Framework" width="100%" />
 
   <p>
-    <a href="https://github.com/dhuruvm/BurgQ/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/release-v2.0.0-38bdf8?style=flat-square" alt="Release v2.0.0" /></a>
+    <a href="https://github.com/dhuruvm/BurgQ/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/release-v3.0.0-38bdf8?style=flat-square" alt="Release v3.0.0" /></a>
     <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-3776ab?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" /></a>
-    <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-12%20crates-f97316?style=flat-square&logo=rust&logoColor=white" alt="Rust 12 Crates" /></a>
+    <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-13%20crates-f97316?style=flat-square&logo=rust&logoColor=white" alt="Rust 13 Crates" /></a>
     <a href="https://learn.microsoft.com/azure/quantum/"><img src="https://img.shields.io/badge/Q%23%20%2F%20QIR-v1.7%20Base-818cf8?style=flat-square" alt="Q# and QIR v1.7" /></a>
     <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/PyTorch-2.2%2B-ee4c2c?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch 2.2+" /></a>
     <a href="https://github.com/dhuruvm/BurgQ/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-GitHub%20Actions-10b981?style=flat-square&logo=githubactions&logoColor=white" alt="CI" /></a>
@@ -20,6 +20,7 @@
     <a href="docs/cli.md">CLI</a> &#x2022;
     <a href="benchmarks/results/latest_report.md">Benchmarks</a> &#x2022;
     <a href="docs/BURG_MANTIS_REAL_TRAINING_REPORT.md">Burg Mantis 46M Report</a> &#x2022;
+    <a href="docs/BURG_Q_2027_2032_Quantum_AI_Vision.md">2027–2032 Vision</a> &#x2022;
     <a href="CONTRIBUTING.md">Contributing</a>
   </p>
 </div>
@@ -31,10 +32,10 @@
 
 ## Overview
 
-**BURG Q** (`v2.0.0`) is a universal hybrid quantum–classical AI training library uniting **Unsloth-class LLM fine-tuning**, **NeMo-class declarative recipes & post-training (`SFT`/`DPO`/`SimPO`/`ORPO`/`GRPO`/`KTO`)**, **multi-framework bridges (`PyTorch`, `JAX`, `Keras 3`)**, **zero-pickle universal export (`SafeTensors`, `PEFT`, `GGUF v3`, `ONNX`, `BQCKPT02`)**, and a **12-crate Rust + Q# quantum engine** (`SV <= 26q`, `DM <= 12q`, `MPS <= 128q`, `Clifford <= 2048q`):
+**BURG Q** (`v3.0.0`) is an industrial, PyPI-ready universal hybrid quantum–classical AI & FTQC training library uniting **Unsloth-class LLM/VLM fine-tuning** (`GatedDeltaNet-2` hybrid `3:1`, `DoRA`/`RSLoRA`/`QuantumLoRA`, `Mirage` vision tower + `[0..1000]` UI grounding), **NeMo/TRL-class post-training & declarative recipes** (`SFT`/`DPO`/`SimPO`/`ORPO`/`GRPO`/`GSPO`/`KTO`, zero-VRAM adapter-bypassed ref passes, deterministic RLVR verifiers), **agentic runtime (`MCP` JSON-RPC 2.0 + `SKILL.md` progressive disclosure + `ObscuraBrowserEnv`)**, **zero-pickle cryptographic export (`BQCKPT03` SHA-256 + Ed25519, streaming GGUF v3 `Q4_K_M`/`Q5_K_M`/`Q6_K`/`Q8_0`/`F16`/`F32`, `mmproj`, `SafeTensors` mmap)**, and a **13-crate zero-GIL Rust + Q# quantum engine** (`SV <= 26q`, `GPU SV <= 28q`, `DM <= 12q`, mixed-canonical `MPS <= 256q`, stabilizer `Clifford <= 4096q` with QEC Pauli-frame syndrome sampling):
 
-- **Python (`python/burgq/`)** — Lazy PyTorch-free core (`PEP 562`), `burgq.llm` (`FastQuantumModel`, `BurgQCausalLM`, NF4 4-bit / INT8 quantization, `LoRA`/`DoRA`/`QuantumLoRA`, `chunked_cross_entropy`), `burgq.posttrain`, `burgq.recipes` (Pydantic v2 YAML), `burgq.data_pipeline` (streaming resumable shards & packing), `burgq.distributed` (`DDP`/`FSDP2`/`DeepSpeed`), `burgq.eval`, `burgq.export`, `burgq.serve` (OpenAI-compatible HTTP + `vLLM`), `burgq.jax`, `burgq.keras`, `VisionQuantumHybrid` / `TimeSeriesQuantumHybrid`, chunkwise parallel Gated DeltaNet `LongContextQuantumTransformer`, and a 6-theme Studio CLI.
-- **Rust (`rust/`, `compiler/`, `backends/`)** — A **12-crate workspace** compiled via PyO3 (`_burgq_core` `abi3-py311`) adding **`burgq-clifford`** (`1024q` GHZ in **`8.83 ms`**), cache-friendly parallel **`DensityMatrix`** (`8q` in **`31.29 ms`**), and GIL-free parallel **`topk_cosine_f32`**.
+- **Python (`python/burgq/`)** — Lazy PyTorch-free core (`PEP 562`), `AMPOrchestrator` (auto `sm_75` T4 `fp16` master weights vs `sm_80+` `bf16`), `burgq.qec` (`rotated_surface` & `bivariate_bicycle_qldpc` neural decoders), `burgq.cutting` (exact gate cutting), `burgq.mitigation` (fractional ZNE, Pauli twirling, PEC, CDR), `burgq.upcycle` (function-preserving `HyperClone` width & `LlamaPro` depth), `burgq.vlm`, `burgq.agents`, `burgq.verifiers`, hardened `burgq.serve` (`401`/`413`/`429`/SSE/`/metrics`/vLLM entry point), `burgq.observability` (OTel `gen_ai.*` + `burgq.quantum.*`), `burgq.jax`, `burgq.keras`, and a 6-theme Studio CLI.
+- **Rust (`rust/`, `compiler/`, `backends/`)** — A **13-crate workspace** (`rustc 1.85.0`, `0` clippy warnings, `30/30` release tests) compiled via PyO3 (`_burgq_core` `abi3-py311`, `gil_used = false`) including **`burgq-gpu`** (cache-tiled contiguous SV forward/VJP), **`burgq-clifford`** (`<= 4096q` + QEC syndrome sampling), mixed-canonical **`burgq-mps`** (`<= 256q`), **`HnswIndex`** (`burgq-memory`), **`Ed25519` `BQCKPT03`** & **GGML K-quants** (`burgq-serialization`), bidirectional OpenQASM 3.0 parser, two-pass lookahead **SABRE**, and fractional folding.
 - **Q# (`qsharp/src/`)** — Modern Q# gate, encoding, entangler, and Pauli measurement libraries, session-reused `ApplyGateTape` simulation, `RunQuantumMemoryCell`, and authentic `TargetProfile.Base` / `Adaptive_RI` **QIR v1.7 LLVM IR** compilation.
 
 ---
@@ -66,7 +67,7 @@ flowchart LR
 | Layer | Directory | Key Responsibilities |
 | --- | --- | --- |
 | **Python** | `python/burgq/` | PyTorch autograd bridge, Quantum Transformers, `LongContextQuantumTransformer`, `QuantumLoRA`, `EpisodicContextStore`, `Trainer`, CLI, IBM/Azure SDK adapters |
-| **Rust (12 Crates)** | `rust/`, `compiler/`, `backends/` | `burgq-core`, `burgq-memory`, `burgq-tensors`, `burgq-mps`, `burgq-clifford`, `burgq-graph`, `burgq-compiler`, `burgq-backends`, `burgq-scheduler`, `burgq-serialization`, `burgq-runtime`, `burgq-py` |
+| **Rust (13 Crates)** | `rust/`, `compiler/`, `backends/` | `burgq-core`, `burgq-memory`, `burgq-tensors`, `burgq-mps`, `burgq-clifford`, `burgq-gpu`, `burgq-graph`, `burgq-compiler`, `burgq-backends`, `burgq-scheduler`, `burgq-serialization`, `burgq-runtime`, `burgq-py` |
 | **Q#** | `qsharp/` | `Rxx/Ryy/Rzz`, `CRx/CRy/CRz`, encodings, entanglers, Pauli measurements, `ApplyGateTape`, Base/Adaptive QIR LLVM IR lowering |
 
 ---

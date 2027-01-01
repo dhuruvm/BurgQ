@@ -496,6 +496,7 @@ class TorchNoisyBackend(QuantumBackend):
         self.phase_damping = float(phase_damping)
         self.amplitude_damping = float(amplitude_damping)
         self.readout_error = float(readout_error)
+        self._mask_cache: dict[tuple[Any, ...], list[list[tuple[float, torch.Tensor, torch.Tensor]]]] = {}
         self._caps = BackendCapabilities(
             name=name,
             provider="burgq_torch_kraus",
@@ -668,7 +669,15 @@ class TorchNoisyBackend(QuantumBackend):
                     rho, n_q, q, c_dtype, device, apply_depol_1q=(len(qs) == 1)
                 )
 
-        masks = _build_pauli_masks(obs_list, n_q, c_dtype, device)
+        mkey = (
+            n_q,
+            tuple((o["name"], tuple((t["coeff"], tuple(t["ops"])) for t in o["terms"])) for o in obs_list),
+            c_dtype,
+            str(device),
+        )
+        if mkey not in self._mask_cache:
+            self._mask_cache[mkey] = _build_pauli_masks(obs_list, n_q, c_dtype, device)
+        masks = self._mask_cache[mkey]
         idx = torch.arange(dim, device=device)
         cols = []
         for obs, obs_terms in zip(obs_list, masks):
@@ -690,18 +699,21 @@ class TorchNoisyBackend(QuantumBackend):
         shots: int | None = None,
         seed: int = 42,
     ) -> ExecutionResult:
-        del shots, seed
         t0 = time.perf_counter()
         real_dtype, _ = _complex_dtype(self.precision, self.device)
         with torch.no_grad():
             x_t = torch.tensor(batch_inputs, dtype=real_dtype, device=self.device)
             w_t = torch.tensor(weights, dtype=real_dtype, device=self.device)
             out = self.forward_tensor(circuit, x_t, w_t)
+            if shots is not None:
+                gen = torch.Generator(device=self.device).manual_seed(int(seed))
+                std = torch.sqrt((1.0 - out.clamp(-1.0, 1.0).pow(2)).clamp(min=0.0) / max(1, int(shots)))
+                out = (out + torch.randn(out.shape, generator=gen, device=self.device, dtype=out.dtype) * std).clamp(-1.0, 1.0)
         return ExecutionResult(
             expectations=out.cpu().double().tolist(),
             forward_circuits=len(batch_inputs) * max(1, len(circuit.qwc_groups())),
             backward_circuits=0,
-            total_shots=0,
+            total_shots=(int(shots) * len(batch_inputs)) if shots is not None else 0,
             circuit_depth=circuit.depth,
             two_qubit_gates=circuit.two_qubit_gates,
             execution_time_us=int((time.perf_counter() - t0) * 1_000_000),

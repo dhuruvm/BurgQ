@@ -36,6 +36,8 @@ class EpisodicContextStore:
         self.timestamps = torch.zeros(self.capacity, dtype=torch.float32)
         self.count = 0
         self.step = 0
+        self._hnsw: Any | None = None
+        self._hnsw_dirty = True
 
     def clear(self) -> None:
         self.keys.zero_()
@@ -44,6 +46,8 @@ class EpisodicContextStore:
         self.timestamps.zero_()
         self.count = 0
         self.step = 0
+        self._hnsw = None
+        self._hnsw_dirty = True
 
     def _effective_scores(self) -> torch.Tensor:
         age = (float(self.step) - self.timestamps[: self.count]).clamp(min=0.0)
@@ -104,6 +108,7 @@ class EpisodicContextStore:
             self.importance[evict_idx] = i_rem
             self.timestamps[evict_idx] = ts
             written += rem
+        self._hnsw_dirty = True
         return written
 
     def retrieve(
@@ -132,8 +137,31 @@ class EpisodicContextStore:
             q_cpu = q_norm.detach().cpu().contiguous()
             mem_k_cpu = self.keys[: self.count].contiguous()
             k = min(int(top_k), self.count)
-            # Use GIL-free parallel Rust top-k cosine search for larger CPU memory banks
-            if self.count >= 256:
+            # Use O(log N) Rust HNSW for large episodic banks (>= 2048), or exact parallel Rust top-k (>= 256)
+            if self.count >= 2048:
+                try:
+                    from burgq import _burgq_core
+
+                    if hasattr(_burgq_core, "RustHnswIndex"):
+                        if self._hnsw is None or self._hnsw_dirty:
+                            hidx = _burgq_core.RustHnswIndex(int(self.key_dim), 16, 128, 42)
+                            hidx.insert_batch_bytes(mem_k_cpu.numpy().tobytes(), int(self.count))
+                            self._hnsw = hidx
+                            self._hnsw_dirty = False
+                        idx_flat, _ = self._hnsw.search_batch_bytes(
+                            q_cpu.numpy().tobytes(), int(bsz), int(k), max(64, int(k) * 4)
+                        )
+                        top_idx_cpu = torch.tensor(idx_flat, dtype=torch.long).reshape(bsz, k)
+                    else:
+                        idx_flat, _ = _burgq_core.topk_cosine_bytes(
+                            q_cpu.numpy().tobytes(), mem_k_cpu.numpy().tobytes(),
+                            int(bsz), int(self.count), int(self.key_dim), int(k),
+                        )
+                        top_idx_cpu = torch.tensor(idx_flat, dtype=torch.long).reshape(bsz, k)
+                except Exception:
+                    sims_cpu = torch.matmul(q_cpu, mem_k_cpu.t())
+                    _, top_idx_cpu = torch.topk(sims_cpu, k=k, dim=-1)
+            elif self.count >= 256:
                 try:
                     from burgq import _burgq_core
 

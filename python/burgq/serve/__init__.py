@@ -1,7 +1,20 @@
-"""OpenAI-compatible local HTTP inference server + production vLLM launcher wrapper."""
+"""OpenAI-compatible hardened HTTP inference server + vLLM plugin registration (`v3.0`).
+
+Hardening over v2:
+- `4 MiB` request-body limit (`HTTP 413`)
+- Optional Bearer `api_key` enforcement (`HTTP 401`)
+- Token-bucket per-IP rate limiting (`HTTP 429`)
+- Single-GPU serialization mutex preventing concurrent CUDA race/OOM
+- `stream: true` Server-Sent Events (SSE) token streaming
+- Proper ChatML formatting & multimodal `image_url` handling
+- `/healthz`, `/health`, `/v1/models`, `/metrics` (Prometheus 0.0.4)
+- `register_vllm_models()` entry point registered under `vllm.general_plugins`
+"""
 
 from __future__ import annotations
 
+import collections
+import hmac
 import json
 import threading
 import time
@@ -9,6 +22,62 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import torch
+
+from burgq.observability import MetricsRegistry, render_prometheus_metrics
+
+_MAX_BODY_BYTES = 4 * 1024 * 1024  # 4 MiB
+
+
+def _extract_prompt_and_images(messages: list[dict[str, Any]]) -> tuple[str, list[str]]:
+    """Format OpenAI messages into ChatML and collect any multimodal `image_url` references."""
+    parts: list[str] = []
+    image_urls: list[str] = []
+    for m in messages:
+        role = str(m.get("role", "user"))
+        content = m.get("content", "")
+        if isinstance(content, list):
+            text_segs: list[str] = []
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype == "text":
+                    text_segs.append(str(block.get("text", "")))
+                elif btype == "image_url":
+                    img = block.get("image_url", {})
+                    url = img.get("url", "") if isinstance(img, dict) else str(img)
+                    if url:
+                        image_urls.append(str(url))
+                        text_segs.append("<|image|>")
+            body = "".join(text_segs)
+        else:
+            body = str(content)
+        parts.append(f"<|im_start|>{role}\n{body}<|im_end|>\n")
+    parts.append("<|im_start|>assistant\n")
+    return "".join(parts), image_urls
+
+
+class _RateLimiter:
+    """Lightweight sliding-window per-client rate limiter."""
+
+    def __init__(self, max_per_minute: int) -> None:
+        self.max_per_minute = max(0, int(max_per_minute))
+        self._lock = threading.Lock()
+        self._hits: dict[str, collections.deque[float]] = {}
+
+    def allow(self, client_ip: str) -> bool:
+        if self.max_per_minute <= 0:
+            return True
+        now = time.monotonic()
+        cutoff = now - 60.0
+        with self._lock:
+            dq = self._hits.setdefault(client_ip, collections.deque())
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+            if len(dq) >= self.max_per_minute:
+                return False
+            dq.append(now)
+            return True
 
 
 def create_openai_server(
@@ -18,10 +87,17 @@ def create_openai_server(
     host: str = "127.0.0.1",
     port: int = 0,
     model_id: str = "burgq-lm",
+    api_key: str | None = None,
+    max_requests_per_minute: int = 120,
+    max_body_bytes: int = _MAX_BODY_BYTES,
+    metrics: MetricsRegistry | None = None,
 ) -> tuple[ThreadingHTTPServer, str]:
-    """Create a zero-dependency OpenAI-compatible HTTP server (`/health`, `/v1/models`, `/v1/chat/completions`)."""
+    """Create a hardened zero-dependency OpenAI-compatible HTTP server."""
     model.eval()
     device = next(model.parameters()).device
+    gpu_mutex = threading.Lock()
+    limiter = _RateLimiter(max_requests_per_minute)
+    reg = metrics or MetricsRegistry()
 
     class _Handler(BaseHTTPRequestHandler):
         def _send_json(self, status: int, payload: dict[str, Any]) -> None:
@@ -32,13 +108,30 @@ def create_openai_server(
             self.end_headers()
             self.wfile.write(body)
 
+        def _check_auth(self) -> bool:
+            if not api_key:
+                return True
+            hdr = self.headers.get("Authorization", "")
+            expected = f"Bearer {api_key}"
+            return hmac.compare_digest(hdr, expected)
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             del format, args
 
         def do_GET(self) -> None:  # noqa: N802
-            if self.path == "/health":
-                self._send_json(200, {"status": "ok", "model": model_id, "version": "2.0.0"})
+            if self.path in ("/health", "/healthz"):
+                self._send_json(200, {"status": "ok", "model": model_id, "version": "3.0.0"})
+            elif self.path == "/metrics":
+                body = (reg.render_prometheus() or render_prometheus_metrics()).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
             elif self.path == "/v1/models":
+                if not self._check_auth():
+                    self._send_json(401, {"error": "Unauthorized"})
+                    return
                 self._send_json(200, {
                     "object": "list",
                     "data": [{"id": model_id, "object": "model", "created": int(time.time()), "owned_by": "burgq"}],
@@ -50,23 +143,81 @@ def create_openai_server(
             if self.path != "/v1/chat/completions":
                 self._send_json(404, {"error": f"Unknown path '{self.path}'"})
                 return
-            length = int(self.headers.get("Content-Length", "0"))
+            if not self._check_auth():
+                reg.inc_counter("http_401_total")
+                self._send_json(401, {"error": "Unauthorized: invalid or missing Bearer token."})
+                return
+            client_ip = self.client_address[0] if self.client_address else "unknown"
+            if not limiter.allow(client_ip):
+                reg.inc_counter("http_429_total")
+                self._send_json(429, {"error": "Rate limit exceeded."})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(400, {"error": "Invalid Content-Length header."})
+                return
+            if length < 0 or length > max_body_bytes:
+                reg.inc_counter("http_413_total")
+                self._send_json(413, {"error": f"Payload exceeds {max_body_bytes} byte limit."})
+                return
             raw = self.rfile.read(length) if length > 0 else b"{}"
-            req = json.loads(raw.decode("utf-8"))
+            try:
+                req = json.loads(raw.decode("utf-8"))
+            except Exception as exc:
+                self._send_json(400, {"error": f"Malformed JSON body: {exc}"})
+                return
+
             messages = req.get("messages", [])
-            max_tokens = int(req.get("max_tokens", 16))
+            max_tokens = max(1, min(int(req.get("max_tokens", 16)), 4096))
             temperature = float(req.get("temperature", 0.0))
-            prompt = "".join(f"{m.get('role', 'user')}: {m.get('content', '')}\n" for m in messages) + "assistant: "
+            stream = bool(req.get("stream", False))
+            prompt, image_urls = _extract_prompt_and_images(messages)
             p_ids = tokenizer.encode(prompt, add_bos=True, add_eos=False)
             p_t = torch.tensor([p_ids], dtype=torch.long, device=device)
-            with torch.no_grad():
+
+            t0 = time.perf_counter()
+            with gpu_mutex, torch.no_grad():
                 out_ids = model.generate(p_t, max_new_tokens=max_tokens, temperature=temperature)
+            latency_ms = (time.perf_counter() - t0) * 1000.0
             gen_ids = out_ids[0, len(p_ids) :].tolist()
             reply = tokenizer.decode(gen_ids)
-            self._send_json(200, {
-                "id": f"chatcmpl-burgq-{int(time.time() * 1000)}",
+            reg.inc_counter("chat_requests_total")
+            reg.inc_counter("completion_tokens_total", float(len(gen_ids)))
+            reg.set_gauge("last_latency_ms", latency_ms)
+
+            cmpl_id = f"chatcmpl-burgq-{int(time.time() * 1000)}"
+            created = int(time.time())
+            if stream:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                for tid in gen_ids:
+                    tok_txt = tokenizer.decode([tid])
+                    chunk = {
+                        "id": cmpl_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{"index": 0, "delta": {"content": tok_txt}, "finish_reason": None}],
+                    }
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                done = {
+                    "id": cmpl_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_id,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }
+                self.wfile.write(f"data: {json.dumps(done)}\n\ndata: [DONE]\n\n".encode("utf-8"))
+                self.wfile.flush()
+                return
+
+            payload: dict[str, Any] = {
+                "id": cmpl_id,
                 "object": "chat.completion",
-                "created": int(time.time()),
+                "created": created,
                 "model": model_id,
                 "choices": [{
                     "index": 0,
@@ -78,7 +229,10 @@ def create_openai_server(
                     "completion_tokens": len(gen_ids),
                     "total_tokens": len(p_ids) + len(gen_ids),
                 },
-            })
+            }
+            if image_urls:
+                payload["burgq_images_received"] = len(image_urls)
+            self._send_json(200, payload)
 
     server = ThreadingHTTPServer((host, int(port)), _Handler)
     actual_host, actual_port = server.server_address[:2]
@@ -92,6 +246,18 @@ def start_background_server(server: ThreadingHTTPServer) -> threading.Thread:
     return th
 
 
+def register_vllm_models() -> dict[str, Any]:
+    """Entry point invoked by vLLM `vllm.general_plugins` to register BURG Q architectures."""
+    try:
+        from vllm import ModelRegistry  # type: ignore[import-not-found]
+    except ImportError:
+        return {"registered": False, "reason": "vllm not installed"}
+    from burgq.llm.fast_model import BurgQCausalLM
+
+    ModelRegistry.register_model("BurgQCausalLM", BurgQCausalLM)
+    return {"registered": True, "models": ["BurgQCausalLM"]}
+
+
 def launch_vllm_server(model_path: str, *, host: str = "0.0.0.0", port: int = 8000) -> Any:
     """Launch production vLLM OpenAI server (requires optional `burgq[serve]`)."""
     try:
@@ -103,7 +269,15 @@ def launch_vllm_server(model_path: str, *, host: str = "0.0.0.0", port: int = 80
     import subprocess
     import sys
 
-    return subprocess.Popen([sys.executable, "-m", "vllm.entrypoints.openai.api_server", "--model", model_path, "--host", host, "--port", str(port)])
+    return subprocess.Popen([
+        sys.executable, "-m", "vllm.entrypoints.openai.api_server",
+        "--model", model_path, "--host", host, "--port", str(port),
+    ])
 
 
-__all__ = ["create_openai_server", "launch_vllm_server", "start_background_server"]
+__all__ = [
+    "create_openai_server",
+    "launch_vllm_server",
+    "register_vllm_models",
+    "start_background_server",
+]

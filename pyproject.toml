@@ -4,8 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "burgq"
-version = "2.0.0"
-description = "BURG Q — Universal Hybrid Quantum-Classical AI Training Library (Python, Rust, Q#)"
+version = "3.0.0"
+description = "BURG Q — Industrial Hybrid Quantum-Classical AI, VLM, Agentic & FTQC/QEC Library (Python, Rust, Q#)"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -19,6 +19,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Programming Language :: Rust",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Scientific/Engineering :: Physics",
@@ -26,8 +27,12 @@ classifiers = [
 keywords = [
     "quantum-computing",
     "quantum-machine-learning",
+    "quantum-error-correction",
+    "qldpc",
     "hybrid-ai",
     "long-context",
+    "gated-deltanet",
+    "vlm",
     "qlora",
     "qsharp",
     "rust",
@@ -37,7 +42,6 @@ dependencies = [
     "numpy>=1.26",
     "pyyaml>=6.0",
     "click>=8.1",
-    "torch>=2.3",
     "pydantic>=2.0",
 ]
 
@@ -68,6 +72,7 @@ dist = ["deepspeed>=0.15"]
 jax = ["jax>=0.4.30", "flax>=0.9", "optax>=0.2"]
 keras = ["keras>=3.5"]
 vision = ["torchvision>=0.18", "timm>=1.0", "pillow>=10.0"]
+agents = ["pillow>=10.0", "sympy>=1.12"]
 export = ["onnx>=1.16", "onnxruntime>=1.19", "safetensors>=0.4"]
 serve = ["vllm>=0.6"]
 eval = ["lm-eval>=0.4.5", "scipy>=1.11", "scikit-learn>=1.4"]
@@ -77,6 +82,7 @@ qiskit = ["qiskit>=1.2", "qiskit-ibm-runtime>=0.28", "qiskit-qasm3-import>=0.5"]
 ml = ["scipy>=1.11", "scikit-learn>=1.4"]
 azure = ["azure-quantum>=2.0"]
 all = [
+    "torch>=2.3",
     "qdk>=1.0",
     "qsharp>=1.0",
     "qiskit>=1.2",
@@ -85,8 +91,10 @@ all = [
     "scipy>=1.11",
     "scikit-learn>=1.4",
     "safetensors>=0.4",
+    "pillow>=10.0",
+    "sympy>=1.12",
 ]
-dev = ["pytest>=8.0", "maturin>=1.7,<2.0"]
+dev = ["pytest>=8.0", "maturin>=1.7,<2.0", "twine>=5.0"]
 
 [project.urls]
 Homepage = "https://github.com/dhuruvm/BurgQ"
@@ -97,6 +105,9 @@ Changelog = "https://github.com/dhuruvm/BurgQ/blob/main/CHANGELOG.md"
 
 [project.scripts]
 burgq = "burgq.cli:main"
+
+[project.entry-points."vllm.general_plugins"]
+burgq_register = "burgq.serve:register_vllm_models"
 
 [tool.maturin]
 manifest-path = "rust/bindings/Cargo.toml"

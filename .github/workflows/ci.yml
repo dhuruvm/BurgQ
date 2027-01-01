@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-14]
         python-version: ["3.11", "3.12", "3.13"]
     steps:
       - name: Check out repository
@@ -29,26 +29,26 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust 1.85.0 toolchain
+        uses: dtolnay/rust-toolchain@1.85.0
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Rust clippy (-D warnings)
-        run: cargo clippy --workspace -- -D warnings
+      - name: Rust clippy (-D warnings, pure-Rust crates)
+        run: cargo clippy --workspace --exclude burgq-py --all-targets -- -D warnings
 
-      - name: Rust workspace unit tests
-        run: cargo test --workspace
+      - name: Rust workspace unit & doc tests (release, pure-Rust crates)
+        run: cargo test --workspace --exclude burgq-py --release
 
       - name: Install Python dependencies (CPU PyTorch + optional extras)
         shell: bash
         run: |
           python -m pip install --upgrade pip
           pip install --index-url https://download.pytorch.org/whl/cpu torch
-          pip install "maturin>=1.7,<2.0" pytest numpy scipy scikit-learn pyyaml click qdk qsharp qiskit qiskit-ibm-runtime qiskit-qasm3-import
+          pip install "maturin>=1.7,<2.0" pytest numpy scipy scikit-learn pyyaml click pydantic qdk qsharp qiskit qiskit-ibm-runtime qiskit-qasm3-import
 
       - name: Build and install native Rust extension (_burgq_core)
         run: maturin develop --release
@@ -73,8 +73,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ["3.11", "3.12", "3.13"]
+        os: [ubuntu-latest, windows-latest, macos-14]
+        python-version: ["3.11"]
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -84,17 +84,18 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust 1.85.0 toolchain
+        uses: dtolnay/rust-toolchain@1.85.0
 
-      - name: Build wheel with maturin
+      - name: Build abi3-py311 wheel with maturin
         uses: PyO3/maturin-action@v1
         with:
           command: build
           args: --release --out dist --interpreter python${{ matrix.python-version }}
+          manylinux: "2_28"
 
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v4
         with:
-          name: burgq-wheel-${{ matrix.os }}-py${{ matrix.python-version }}
+          name: burgq-wheel-${{ matrix.os }}-abi3
           path: dist/*.whl

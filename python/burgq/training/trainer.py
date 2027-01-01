@@ -12,6 +12,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
+from burgq.amp import AMPOrchestrator
 from burgq.backends.torch_backend import resolve_torch_device
 from burgq.config import ExperimentConfig, seed_everything
 from burgq.data import to_dataloader
@@ -92,7 +93,9 @@ class Trainer:
         self.loss_fn: nn.Module | None = None
         self.history: list[EpochMetrics] = []
         self._is_classification: bool = True
+        self.amp: AMPOrchestrator | None = None
         self.scaler: torch.amp.GradScaler | None = None
+        self._scheduler_per_step: bool = False
 
     def _quantum_layers(self) -> list[QuantumLayer]:
         return [m for m in self.model.modules() if isinstance(m, QuantumLayer)]
@@ -223,26 +226,47 @@ class Trainer:
             optimizer=self.optimizer_spec if isinstance(self.optimizer_spec, str) else self.optimizer_spec.__class__.__name__,
         )
 
+        self.amp = AMPOrchestrator(self.device, amp_dtype=self.amp_dtype, promote_fp16_masters=True)
+        self.amp.prepare_model(self.model)
+        self.scaler = self.amp.scaler
+
         if self.scheduler is None and self.lr_scheduler_spec is not None:
-            if self.lr_scheduler_spec.lower() == "cosine":
+            sched_name = self.lr_scheduler_spec.lower()
+            steps_per_epoch = max(1, (len(train_loader) + self.grad_accum_steps - 1) // self.grad_accum_steps)
+            total_steps = max(1, epochs * steps_per_epoch)
+            if sched_name in ("cosine", "cosine_epoch"):
                 self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
                     self.optimizer.inner, T_max=max(1, epochs)
                 )
+                self._scheduler_per_step = False
+            elif sched_name in ("cosine_warmup", "warmup_cosine"):
+                warmup = max(1, int(0.05 * total_steps))
+                def _lr_cos(step: int) -> float:
+                    if step < warmup:
+                        return float(step + 1) / float(warmup)
+                    prog = min(1.0, float(step - warmup) / max(1, total_steps - warmup))
+                    return 0.1 + 0.9 * 0.5 * (1.0 + float(np.cos(np.pi * prog)))
+                self.scheduler = torch.optim.lr_scheduler.LambdaLR(self.optimizer.inner, lr_lambda=_lr_cos)
+                self._scheduler_per_step = True
+            elif sched_name == "wsd":
+                warmup = max(1, int(0.05 * total_steps))
+                decay_start = max(warmup + 1, int(0.85 * total_steps))
+                def _lr_wsd(step: int) -> float:
+                    if step < warmup:
+                        return float(step + 1) / float(warmup)
+                    if step < decay_start:
+                        return 1.0
+                    prog = min(1.0, float(step - decay_start) / max(1, total_steps - decay_start))
+                    return 0.1 + 0.9 * (1.0 - prog)
+                self.scheduler = torch.optim.lr_scheduler.LambdaLR(self.optimizer.inner, lr_lambda=_lr_wsd)
+                self._scheduler_per_step = True
             else:
-                raise ValueError(f"Unsupported lr_scheduler '{self.lr_scheduler_spec}'. Expected: None, cosine.")
+                raise ValueError(
+                    f"Unsupported lr_scheduler '{self.lr_scheduler_spec}'. "
+                    "Expected: None, cosine, cosine_epoch, cosine_warmup, wsd."
+                )
 
-        amp_torch_dtype: torch.dtype | None = None
-        if self.amp_dtype is not None:
-            a = self.amp_dtype.lower()
-            if a in ("bf16", "bfloat16"):
-                amp_torch_dtype = torch.bfloat16
-            elif a in ("fp16", "float16"):
-                amp_torch_dtype = torch.float16
-            else:
-                raise ValueError(f"Unsupported amp_dtype '{self.amp_dtype}'. Expected: None, bf16, fp16.")
-        use_grad_scaler = amp_torch_dtype == torch.float16 and self.device.type == "cuda"
-        if use_grad_scaler and self.scaler is None:
-            self.scaler = torch.amp.GradScaler("cuda")
+        amp_torch_dtype = self.amp.compute_dtype
 
         budget_ctx = (
             memory_budget(self.memory_budget_mb)
@@ -268,27 +292,31 @@ class Trainer:
                 for b_idx, (bx, by) in enumerate(train_loader):
                     bx = bx.to(self.device)
                     by = by.to(self.device)
-                    if amp_torch_dtype is not None:
-                        with torch.autocast(device_type=self.device.type, dtype=amp_torch_dtype):
+                    if amp_torch_dtype is not None and self.amp is not None:
+                        with self.amp.autocast():
                             logits = self.model(bx)
                             loss = self.loss_fn(logits, by)
                     else:
                         logits = self.model(bx)
                         loss = self.loss_fn(logits, by)
                     scaled_loss = loss / self.grad_accum_steps
-                    if self.scaler is not None:
-                        self.scaler.scale(scaled_loss).backward()
+                    if self.amp is not None:
+                        self.amp.backward(scaled_loss)
                     else:
                         scaled_loss.backward()
 
                     should_step = ((b_idx + 1) % self.grad_accum_steps == 0) or (b_idx + 1 == num_batches)
                     if should_step:
                         if self.scaler is not None:
+                            if self.amp is not None:
+                                self.amp.clear_stale_fp16_grads(self.model)
                             self.scaler.unscale_(self.optimizer.inner)
                             stats = self.optimizer.step()
                             self.scaler.update()
                         else:
                             stats = self.optimizer.step()
+                        if self.scheduler is not None and self._scheduler_per_step:
+                            self.scheduler.step()
                         self.optimizer.zero_grad()
                         c_norms.append(stats["classical_grad_norm"])
                         q_norms.append(stats["quantum_grad_norm"])
@@ -302,7 +330,7 @@ class Trainer:
                         all_preds.append(logits.detach().argmax(dim=-1).cpu().numpy())
                         all_targets.append(by.detach().cpu().numpy())
 
-                if self.scheduler is not None:
+                if self.scheduler is not None and not self._scheduler_per_step:
                     self.scheduler.step()
 
                 train_loss = running_loss / max(1, n_samples)
@@ -371,8 +399,6 @@ class Trainer:
                     if val_loss < best_val_loss - 1e-6:
                         best_val_loss = val_loss
                         patience_counter = 0
-                        if restore_best_weights:
-                            best_state = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
                         if ckpt_dir is not None and is_rank0:
                             save_checkpoint(
                                 ckpt_dir / "best.bqckpt",
@@ -382,13 +408,18 @@ class Trainer:
                                 metrics=metrics.to_dict(),
                                 config=cfg,
                             )
+                        elif restore_best_weights:
+                            best_state = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
                     else:
                         patience_counter += 1
                         if early_stopping_patience is not None and patience_counter >= early_stopping_patience:
                             break
 
-            if restore_best_weights and best_state is not None:
-                self.model.load_state_dict({k: v.to(device=self.device) for k, v in best_state.items()})
+            if restore_best_weights:
+                if ckpt_dir is not None and (ckpt_dir / "best.bqckpt").is_file():
+                    load_checkpoint(ckpt_dir / "best.bqckpt", self.model, map_location=self.device)
+                elif best_state is not None:
+                    self.model.load_state_dict({k: v.to(device=self.device) for k, v in best_state.items()})
 
         return self.history
 

@@ -54,21 +54,22 @@ from burgq.serve import create_openai_server, start_background_server
 
 
 def test_v2_version_and_12_crate_core() -> None:
-    assert bq.__version__ == "2.0.0"
+    assert bq.__version__ == "3.0.0"
     info = _burgq_core.rust_core_info()
-    assert info["crate_version"] == "2.0.0"
+    assert info["crate_version"] == "3.0.0"
+    assert int(info["crate_count"]) == 13
     assert int(info["max_simulator_qubits"]) == 26
     assert int(info["max_density_matrix_qubits"]) == 12
-    assert int(info["max_mps_qubits"]) == 128
-    assert int(info["max_clifford_qubits"]) == 2048
+    assert int(info["max_mps_qubits"]) == 256
+    assert int(info["max_clifford_qubits"]) == 4096
 
 
 def test_vg2_torch_free_core_import() -> None:
     code = (
         "import sys; sys.modules['torch'] = None; "
         "import burgq; from burgq import _burgq_core; "
-        "assert burgq.__version__ == '2.0.0'; "
-        "assert _burgq_core.rust_core_info()['max_clifford_qubits'] == 2048; "
+        "assert burgq.__version__ == '3.0.0'; "
+        "assert _burgq_core.rust_core_info()['max_clifford_qubits'] == 4096; "
         "c = _burgq_core.CircuitSpec('c', 2, 0, 0); c.add_gate('H', [0]); c.add_gate('CNOT', [0, 1]); "
         "c.add_observable('Z0 Z1'); "
         "exps, _ = _burgq_core.run_clifford_forward(c); assert exps == [1.0]"

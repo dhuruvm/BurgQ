@@ -1,4 +1,13 @@
-"""NeMo/TRL-class post-training trainers: SFT, DPO/SimPO/ORPO, GRPO, and KTO."""
+"""NeMo/TRL-class post-training trainers: SFT, DPO/SimPO/ORPO, GRPO, GSPO, and KTO (v3.0).
+
+Upgrades over v2:
+- All trainers route mixed precision through `AMPOrchestrator` (fixes `BUG-06` FP16 unscale crash on T4).
+- `DPOTrainer`, `GRPOTrainer`, `GSPOTrainer`, and `KTOTrainer` use **zero-VRAM adapter-bypassed**
+  reference forward passes (`with disable_adapters(self.model):`) instead of `copy.deepcopy(model)`
+  whenever adapters are attached (`BUG-12` fixed).
+- `GRPOTrainer` / `GSPOTrainer` add token-level asymmetric PPO clipping (`eps_low=0.20`, `eps_high=0.28`),
+  zero-std reward-group skipping, non-negative `k3` KL penalty, and optional multimodal `pixel_values`.
+"""
 
 from __future__ import annotations
 
@@ -11,19 +20,34 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
+from burgq.amp import AMPOrchestrator
 from burgq.backends.torch_backend import resolve_torch_device
+from burgq.llm.adapters import disable_adapters, has_adapters
 from burgq.memory import memory_budget
 
 
-def _sequence_logprob(
+def _build_ref_model(model: nn.Module, device: torch.device) -> tuple[nn.Module | None, bool]:
+    """Return `(ref_model, uses_adapter_bypass)` — avoids `copy.deepcopy` when PEFT adapters exist."""
+    if has_adapters(model):
+        return None, True
+    ref = copy.deepcopy(model).to(device).eval()
+    for p in ref.parameters():
+        p.requires_grad_(False)
+    return ref, False
+
+
+def _token_logprobs(
     model: nn.Module,
     input_ids: torch.Tensor,
     prompt_lens: Sequence[int] | None = None,
     *,
-    average: bool = False,
-) -> torch.Tensor:
-    """Compute per-sequence summed (or length-normalized) completion log-probabilities."""
-    out = model(input_ids)
+    pixel_values: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return `(per_token_logprobs, completion_mask)` for shifted target tokens."""
+    if pixel_values is not None:
+        out = model(input_ids, pixel_values=pixel_values)
+    else:
+        out = model(input_ids)
     logits = out["logits"] if isinstance(out, dict) else out
     shift_logits = logits[:, :-1, :].float()
     shift_targets = input_ids[:, 1:]
@@ -35,6 +59,19 @@ def _sequence_logprob(
         for b, pl in enumerate(prompt_lens):
             cut = max(0, int(pl) - 1)
             mask[b, :cut] = 0.0
+    return tok_lp, mask
+
+
+def _sequence_logprob(
+    model: nn.Module,
+    input_ids: torch.Tensor,
+    prompt_lens: Sequence[int] | None = None,
+    *,
+    average: bool = False,
+    pixel_values: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute per-sequence summed (or length-normalized) completion log-probabilities."""
+    tok_lp, mask = _token_logprobs(model, input_ids, prompt_lens, pixel_values=pixel_values)
     masked = tok_lp * mask
     if average:
         return masked.sum(dim=-1) / mask.sum(dim=-1).clamp(min=1.0)
@@ -54,7 +91,7 @@ def _pad_batch(
 
 
 class SFTTrainer:
-    """Supervised Fine-Tuning trainer with chunked CE, grad accumulation, and memory budget."""
+    """Supervised Fine-Tuning trainer with chunked CE, AMPOrchestrator, grad accumulation, and memory budget."""
 
     def __init__(
         self,
@@ -67,17 +104,20 @@ class SFTTrainer:
         weight_decay: float = 0.01,
         max_grad_norm: float = 1.0,
         memory_budget_mb: float | None = None,
+        amp_dtype: str | None = None,
         device: str | torch.device = "auto",
     ) -> None:
         self.device = resolve_torch_device(device)
         self.model = model.to(self.device)
+        self.amp = AMPOrchestrator(self.device, amp_dtype=amp_dtype, promote_fp16_masters=True)
+        self.amp.prepare_model(self.model)
         self.dataset = dataset
         self.batch_size = max(1, int(batch_size))
         self.grad_accum_steps = max(1, int(grad_accum_steps))
         self.max_grad_norm = float(max_grad_norm)
         self.memory_budget_mb = memory_budget_mb
-        params = [p for p in self.model.parameters() if p.requires_grad]
-        self.optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
+        self._params = [p for p in self.model.parameters() if p.requires_grad]
+        self.optimizer = torch.optim.AdamW(self._params, lr=lr, weight_decay=weight_decay)
 
     def train(self, epochs: int = 1) -> list[dict[str, float]]:
         loader = DataLoader(self.dataset, batch_size=self.batch_size, shuffle=True)
@@ -89,22 +129,31 @@ class SFTTrainer:
                 self.optimizer.zero_grad(set_to_none=True)
                 total_loss = 0.0
                 steps = 0
-                for bi, (input_ids, labels) in enumerate(loader):
+                for bi, batch in enumerate(loader):
+                    if len(batch) == 3:
+                        input_ids, labels, doc_ids = batch
+                        doc_ids = doc_ids.to(self.device)
+                    else:
+                        input_ids, labels = batch
+                        doc_ids = None
                     input_ids = input_ids.to(self.device)
                     labels = labels.to(self.device)
-                    out = self.model(input_ids, labels=labels)
-                    loss = out["loss"] if isinstance(out, dict) else F.cross_entropy(
-                        out[:, :-1, :].reshape(-1, out.shape[-1]).float(),
-                        labels[:, 1:].reshape(-1),
-                        ignore_index=-100,
-                    )
-                    (loss / self.grad_accum_steps).backward()
-                    if ((bi + 1) % self.grad_accum_steps == 0) or (bi + 1 == len(loader)):
-                        torch.nn.utils.clip_grad_norm_(
-                            [p for p in self.model.parameters() if p.requires_grad],
-                            self.max_grad_norm,
+                    with self.amp.autocast():
+                        if doc_ids is not None:
+                            try:
+                                out = self.model(input_ids, labels=labels, doc_ids=doc_ids)
+                            except TypeError:
+                                out = self.model(input_ids, labels=labels)
+                        else:
+                            out = self.model(input_ids, labels=labels)
+                        loss = out["loss"] if isinstance(out, dict) else F.cross_entropy(
+                            out[:, :-1, :].reshape(-1, out.shape[-1]).float(),
+                            labels[:, 1:].reshape(-1),
+                            ignore_index=-100,
                         )
-                        self.optimizer.step()
+                    self.amp.backward(loss / self.grad_accum_steps)
+                    if ((bi + 1) % self.grad_accum_steps == 0) or (bi + 1 == len(loader)):
+                        self.amp.step(self.optimizer, self._params, max_grad_norm=self.max_grad_norm)
                         self.optimizer.zero_grad(set_to_none=True)
                     total_loss += float(loss.item())
                     steps += 1
@@ -113,7 +162,7 @@ class SFTTrainer:
 
 
 class DPOTrainer:
-    """Preference optimization supporting standard `dpo`, reference-free `simpo`, and `orpo`."""
+    """Preference optimization supporting standard `dpo` (zero-VRAM adapter ref), `simpo`, and `orpo`."""
 
     def __init__(
         self,
@@ -124,23 +173,33 @@ class DPOTrainer:
         beta: float = 0.1,
         gamma: float = 0.5,
         lr: float = 5e-5,
+        amp_dtype: str | None = None,
         device: str | torch.device = "auto",
     ) -> None:
         if loss_type not in ("dpo", "simpo", "orpo"):
             raise ValueError(f"Unsupported loss_type '{loss_type}'. Expected: dpo, simpo, orpo.")
         self.device = resolve_torch_device(device)
         self.model = model.to(self.device)
+        self.amp = AMPOrchestrator(self.device, amp_dtype=amp_dtype, promote_fp16_masters=True)
+        self.amp.prepare_model(self.model)
         self.tokenizer = tokenizer
         self.loss_type = loss_type
         self.beta = float(beta)
         self.gamma = float(gamma)
         self.ref_model: nn.Module | None = None
+        self._use_adapter_bypass: bool = False
         if loss_type == "dpo":
-            self.ref_model = copy.deepcopy(self.model).to(self.device).eval()
-            for p in self.ref_model.parameters():
-                p.requires_grad_(False)
-        params = [p for p in self.model.parameters() if p.requires_grad]
-        self.optimizer = torch.optim.AdamW(params, lr=lr)
+            self.ref_model, self._use_adapter_bypass = _build_ref_model(self.model, self.device)
+        self._params = [p for p in self.model.parameters() if p.requires_grad]
+        self.optimizer = torch.optim.AdamW(self._params, lr=lr)
+
+    def _ref_logprob(self, seq_t: torch.Tensor, p_lens: Sequence[int]) -> torch.Tensor:
+        with torch.no_grad(), self.amp.autocast():
+            if self._use_adapter_bypass:
+                with disable_adapters(self.model):
+                    return _sequence_logprob(self.model, seq_t, p_lens)
+            assert self.ref_model is not None
+            return _sequence_logprob(self.ref_model, seq_t, p_lens)
 
     def train(self, pairs: Sequence[dict[str, str]], *, epochs: int = 1, batch_size: int = 4) -> list[dict[str, float]]:
         pad_id = int(getattr(self.tokenizer, "pad_token_id", 0) or 0)
@@ -165,35 +224,32 @@ class DPOTrainer:
                 c_t = _pad_batch(c_seqs, pad_id, self.device)
                 r_t = _pad_batch(r_seqs, pad_id, self.device)
 
-                if self.loss_type == "dpo" and self.ref_model is not None:
-                    pol_c = _sequence_logprob(self.model, c_t, p_lens)
-                    pol_r = _sequence_logprob(self.model, r_t, p_lens)
-                    with torch.no_grad():
-                        ref_c = _sequence_logprob(self.ref_model, c_t, p_lens)
-                        ref_r = _sequence_logprob(self.ref_model, r_t, p_lens)
-                    margin = self.beta * ((pol_c - ref_c) - (pol_r - ref_r))
-                    loss = -F.logsigmoid(margin).mean()
-                elif self.loss_type == "simpo":
-                    pol_c = _sequence_logprob(self.model, c_t, p_lens, average=True)
-                    pol_r = _sequence_logprob(self.model, r_t, p_lens, average=True)
-                    margin = self.beta * (pol_c - pol_r) - self.gamma
-                    loss = -F.logsigmoid(margin).mean()
-                else:  # ORPO
-                    pol_c = _sequence_logprob(self.model, c_t, p_lens, average=True)
-                    pol_r = _sequence_logprob(self.model, r_t, p_lens, average=True)
-                    sft_loss = -pol_c.mean()
-                    odds_c = pol_c.exp().clamp(1e-6, 1.0 - 1e-6)
-                    odds_r = pol_r.exp().clamp(1e-6, 1.0 - 1e-6)
-                    log_odds = torch.log(odds_c / (1.0 - odds_c)) - torch.log(odds_r / (1.0 - odds_r))
-                    margin = log_odds
-                    loss = sft_loss - self.beta * F.logsigmoid(log_odds).mean()
+                with self.amp.autocast():
+                    if self.loss_type == "dpo":
+                        pol_c = _sequence_logprob(self.model, c_t, p_lens)
+                        pol_r = _sequence_logprob(self.model, r_t, p_lens)
+                        ref_c = self._ref_logprob(c_t, p_lens)
+                        ref_r = self._ref_logprob(r_t, p_lens)
+                        margin = self.beta * ((pol_c - ref_c) - (pol_r - ref_r))
+                        loss = -F.logsigmoid(margin).mean()
+                    elif self.loss_type == "simpo":
+                        pol_c = _sequence_logprob(self.model, c_t, p_lens, average=True)
+                        pol_r = _sequence_logprob(self.model, r_t, p_lens, average=True)
+                        margin = self.beta * (pol_c - pol_r) - self.gamma
+                        loss = -F.logsigmoid(margin).mean()
+                    else:  # ORPO
+                        pol_c = _sequence_logprob(self.model, c_t, p_lens, average=True)
+                        pol_r = _sequence_logprob(self.model, r_t, p_lens, average=True)
+                        sft_loss = -pol_c.mean()
+                        odds_c = pol_c.exp().clamp(1e-6, 1.0 - 1e-6)
+                        odds_r = pol_r.exp().clamp(1e-6, 1.0 - 1e-6)
+                        log_odds = torch.log(odds_c / (1.0 - odds_c)) - torch.log(odds_r / (1.0 - odds_r))
+                        margin = log_odds
+                        loss = sft_loss - self.beta * F.logsigmoid(log_odds).mean()
 
                 self.optimizer.zero_grad(set_to_none=True)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(
-                    [p for p in self.model.parameters() if p.requires_grad], 1.0
-                )
-                self.optimizer.step()
+                self.amp.backward(loss)
+                self.amp.step(self.optimizer, self._params, max_grad_norm=1.0)
                 losses.append(float(loss.item()))
                 margins.append(float(margin.mean().item()))
             history.append({
@@ -205,7 +261,7 @@ class DPOTrainer:
 
 
 class GRPOTrainer:
-    """Group Relative Policy Optimization with verifiable reward functions & KL regularization."""
+    """Group Relative Policy Optimization with DAPO asymmetric clipping, zero-std guard, `k3` KL & VLM support."""
 
     def __init__(
         self,
@@ -216,69 +272,213 @@ class GRPOTrainer:
         group_size: int = 4,
         max_new_tokens: int = 16,
         kl_beta: float = 0.04,
+        clip_eps_low: float = 0.20,
+        clip_eps_high: float = 0.28,
         lr: float = 5e-5,
         temperature: float = 0.8,
+        amp_dtype: str | None = None,
         device: str | torch.device = "auto",
     ) -> None:
         self.device = resolve_torch_device(device)
         self.model = model.to(self.device)
+        self.amp = AMPOrchestrator(self.device, amp_dtype=amp_dtype, promote_fp16_masters=True)
+        self.amp.prepare_model(self.model)
         self.tokenizer = tokenizer
         self.reward_fn = reward_fn
         self.group_size = max(2, int(group_size))
         self.max_new_tokens = int(max_new_tokens)
         self.kl_beta = float(kl_beta)
+        self.clip_eps_low = float(clip_eps_low)
+        self.clip_eps_high = float(clip_eps_high)
         self.temperature = float(temperature)
-        self.ref_model = copy.deepcopy(self.model).to(self.device).eval()
-        for p in self.ref_model.parameters():
-            p.requires_grad_(False)
-        params = [p for p in self.model.parameters() if p.requires_grad]
-        self.optimizer = torch.optim.AdamW(params, lr=lr)
+        self.ref_model, self._use_adapter_bypass = _build_ref_model(self.model, self.device)
+        self._params = [p for p in self.model.parameters() if p.requires_grad]
+        self.optimizer = torch.optim.AdamW(self._params, lr=lr)
 
-    def train(self, prompts: Sequence[str], *, epochs: int = 1) -> list[dict[str, float]]:
+    def _ref_token_lp(
+        self,
+        full_ids: torch.Tensor,
+        p_lens: Sequence[int],
+        pixel_values: torch.Tensor | None,
+    ) -> torch.Tensor:
+        with torch.no_grad(), self.amp.autocast():
+            if self._use_adapter_bypass:
+                with disable_adapters(self.model):
+                    ref_tok, _ = _token_logprobs(self.model, full_ids, p_lens, pixel_values=pixel_values)
+                    return ref_tok
+            assert self.ref_model is not None
+            ref_tok, _ = _token_logprobs(self.ref_model, full_ids, p_lens, pixel_values=pixel_values)
+            return ref_tok
+
+    def train(
+        self,
+        prompts: Sequence[str],
+        *,
+        epochs: int = 1,
+        pixel_values_list: Sequence[torch.Tensor | None] | None = None,
+    ) -> list[dict[str, float]]:
         history: list[dict[str, float]] = []
         for ep in range(1, epochs + 1):
             losses: list[float] = []
             mean_rewards: list[float] = []
-            for prompt in prompts:
+            skipped_zero_std = 0
+            for idx, prompt in enumerate(prompts):
+                pv_one = pixel_values_list[idx] if pixel_values_list is not None else None
+                pv_grp = (
+                    pv_one.to(self.device).repeat(self.group_size, *([1] * (pv_one.ndim - 1)))
+                    if pv_one is not None
+                    else None
+                )
                 p_ids = self.tokenizer.encode(prompt, add_bos=True, add_eos=False)
                 p_t = torch.tensor([p_ids] * self.group_size, dtype=torch.long, device=self.device)
-                # Generate group of completions using KV-cache
                 if hasattr(self.model, "generate"):
-                    full_ids = self.model.generate(
-                        p_t,
-                        max_new_tokens=self.max_new_tokens,
-                        temperature=self.temperature,
-                    )
+                    with torch.no_grad(), self.amp.autocast():
+                        if pv_grp is not None:
+                            full_ids = self.model.generate(
+                                p_t,
+                                max_new_tokens=self.max_new_tokens,
+                                temperature=self.temperature,
+                                pixel_values=pv_grp,
+                            )
+                        else:
+                            full_ids = self.model.generate(
+                                p_t,
+                                max_new_tokens=self.max_new_tokens,
+                                temperature=self.temperature,
+                            )
                 else:
                     full_ids = p_t
+
                 rewards_list = []
                 for g in range(self.group_size):
                     comp_text = self.tokenizer.decode(full_ids[g, len(p_ids) :].tolist())
                     rewards_list.append(float(self.reward_fn(prompt, comp_text)))
                 rewards = torch.tensor(rewards_list, dtype=torch.float32, device=self.device)
-                adv = (rewards - rewards.mean()) / (rewards.std(unbiased=False) + 1e-6)
+                std = rewards.std(unbiased=False)
+                mean_rewards.append(float(rewards.mean().item()))
+                if float(std.item()) < 1e-6:
+                    skipped_zero_std += 1
+                    continue
+                adv = (rewards - rewards.mean()) / (std + 1e-6)
+
+                p_lens = [len(p_ids)] * self.group_size
+                with torch.no_grad(), self.amp.autocast():
+                    old_tok_lp, mask = _token_logprobs(self.model, full_ids, p_lens, pixel_values=pv_grp)
+                ref_tok_lp = self._ref_token_lp(full_ids, p_lens, pv_grp)
 
                 self.model.train()
-                p_lens = [len(p_ids)] * self.group_size
-                pol_lp = _sequence_logprob(self.model, full_ids, p_lens, average=True)
-                with torch.no_grad():
-                    ref_lp = _sequence_logprob(self.ref_model, full_ids, p_lens, average=True)
-                # GRPO objective: -E[adv * log pi] + beta * KL(pi || ref) approx
-                kl_approx = (ref_lp - pol_lp).exp() - (ref_lp - pol_lp) - 1.0
-                loss = -(adv.detach() * pol_lp).mean() + self.kl_beta * kl_approx.clamp(min=0.0).mean()
+                with self.amp.autocast():
+                    pol_tok_lp, _ = _token_logprobs(self.model, full_ids, p_lens, pixel_values=pv_grp)
+                    # Asymmetric PPO/DAPO token clipping [1 - eps_low, 1 + eps_high]
+                    ratio = torch.exp((pol_tok_lp - old_tok_lp).clamp(-20.0, 20.0))
+                    clipped = ratio.clamp(1.0 - self.clip_eps_low, 1.0 + self.clip_eps_high)
+                    adv_tok = adv.detach().unsqueeze(-1)
+                    surr = torch.minimum(ratio * adv_tok, clipped * adv_tok)
+                    # Non-negative k3 KL estimator: exp(ref - pol) - (ref - pol) - 1 >= 0
+                    diff = (ref_tok_lp - pol_tok_lp).clamp(-20.0, 20.0)
+                    kl_k3 = (diff.exp() - diff - 1.0).clamp(min=0.0)
+                    tok_loss = (-surr + self.kl_beta * kl_k3) * mask
+                    loss = tok_loss.sum() / mask.sum().clamp(min=1.0)
 
                 self.optimizer.zero_grad(set_to_none=True)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(
-                    [p for p in self.model.parameters() if p.requires_grad], 1.0
-                )
-                self.optimizer.step()
+                self.amp.backward(loss)
+                self.amp.step(self.optimizer, self._params, max_grad_norm=1.0)
                 losses.append(float(loss.item()))
-                mean_rewards.append(float(rewards.mean().item()))
+
             history.append({
                 "epoch": float(ep),
-                "loss": sum(losses) / max(1, len(losses)),
+                "loss": sum(losses) / len(losses) if losses else 0.0,
                 "mean_reward": sum(mean_rewards) / max(1, len(mean_rewards)),
+                "skipped_zero_std_groups": float(skipped_zero_std),
+            })
+        return history
+
+
+class GSPOTrainer(GRPOTrainer):
+    """Group Sequence Policy Optimization (sequence-level geometric-mean importance ratio + `k3` KL)."""
+
+    def train(
+        self,
+        prompts: Sequence[str],
+        *,
+        epochs: int = 1,
+        pixel_values_list: Sequence[torch.Tensor | None] | None = None,
+    ) -> list[dict[str, float]]:
+        history: list[dict[str, float]] = []
+        for ep in range(1, epochs + 1):
+            losses: list[float] = []
+            mean_rewards: list[float] = []
+            skipped_zero_std = 0
+            for idx, prompt in enumerate(prompts):
+                pv_one = pixel_values_list[idx] if pixel_values_list is not None else None
+                pv_grp = (
+                    pv_one.to(self.device).repeat(self.group_size, *([1] * (pv_one.ndim - 1)))
+                    if pv_one is not None
+                    else None
+                )
+                p_ids = self.tokenizer.encode(prompt, add_bos=True, add_eos=False)
+                p_t = torch.tensor([p_ids] * self.group_size, dtype=torch.long, device=self.device)
+                if hasattr(self.model, "generate"):
+                    with torch.no_grad(), self.amp.autocast():
+                        if pv_grp is not None:
+                            full_ids = self.model.generate(
+                                p_t,
+                                max_new_tokens=self.max_new_tokens,
+                                temperature=self.temperature,
+                                pixel_values=pv_grp,
+                            )
+                        else:
+                            full_ids = self.model.generate(
+                                p_t,
+                                max_new_tokens=self.max_new_tokens,
+                                temperature=self.temperature,
+                            )
+                else:
+                    full_ids = p_t
+
+                rewards_list = []
+                for g in range(self.group_size):
+                    comp_text = self.tokenizer.decode(full_ids[g, len(p_ids) :].tolist())
+                    rewards_list.append(float(self.reward_fn(prompt, comp_text)))
+                rewards = torch.tensor(rewards_list, dtype=torch.float32, device=self.device)
+                std = rewards.std(unbiased=False)
+                mean_rewards.append(float(rewards.mean().item()))
+                if float(std.item()) < 1e-6:
+                    skipped_zero_std += 1
+                    continue
+                adv = (rewards - rewards.mean()) / (std + 1e-6)
+
+                p_lens = [len(p_ids)] * self.group_size
+                with torch.no_grad(), self.amp.autocast():
+                    old_seq = _sequence_logprob(self.model, full_ids, p_lens, average=True, pixel_values=pv_grp)
+                    if self._use_adapter_bypass:
+                        with disable_adapters(self.model):
+                            ref_seq = _sequence_logprob(self.model, full_ids, p_lens, average=True, pixel_values=pv_grp)
+                    else:
+                        assert self.ref_model is not None
+                        ref_seq = _sequence_logprob(self.ref_model, full_ids, p_lens, average=True, pixel_values=pv_grp)
+
+                self.model.train()
+                with self.amp.autocast():
+                    pol_seq = _sequence_logprob(self.model, full_ids, p_lens, average=True, pixel_values=pv_grp)
+                    # Sequence-level geometric-mean importance ratio
+                    ratio = torch.exp((pol_seq - old_seq).clamp(-20.0, 20.0))
+                    clipped = ratio.clamp(1.0 - self.clip_eps_low, 1.0 + self.clip_eps_high)
+                    surr = torch.minimum(ratio * adv.detach(), clipped * adv.detach())
+                    diff = (ref_seq - pol_seq).clamp(-20.0, 20.0)
+                    kl_k3 = (diff.exp() - diff - 1.0).clamp(min=0.0)
+                    loss = (-surr + self.kl_beta * kl_k3).mean()
+
+                self.optimizer.zero_grad(set_to_none=True)
+                self.amp.backward(loss)
+                self.amp.step(self.optimizer, self._params, max_grad_norm=1.0)
+                losses.append(float(loss.item()))
+
+            history.append({
+                "epoch": float(ep),
+                "loss": sum(losses) / len(losses) if losses else 0.0,
+                "mean_reward": sum(mean_rewards) / max(1, len(mean_rewards)),
+                "skipped_zero_std_groups": float(skipped_zero_std),
             })
         return history
 
@@ -293,16 +493,18 @@ class KTOTrainer:
         *,
         beta: float = 0.1,
         lr: float = 5e-5,
+        amp_dtype: str | None = None,
         device: str | torch.device = "auto",
     ) -> None:
         self.device = resolve_torch_device(device)
         self.model = model.to(self.device)
+        self.amp = AMPOrchestrator(self.device, amp_dtype=amp_dtype, promote_fp16_masters=True)
+        self.amp.prepare_model(self.model)
         self.tokenizer = tokenizer
         self.beta = float(beta)
-        self.ref_model = copy.deepcopy(self.model).to(self.device).eval()
-        for p in self.ref_model.parameters():
-            p.requires_grad_(False)
-        self.optimizer = torch.optim.AdamW([p for p in self.model.parameters() if p.requires_grad], lr=lr)
+        self.ref_model, self._use_adapter_bypass = _build_ref_model(self.model, self.device)
+        self._params = [p for p in self.model.parameters() if p.requires_grad]
+        self.optimizer = torch.optim.AdamW(self._params, lr=lr)
 
     def train(self, items: Sequence[dict[str, Any]], *, epochs: int = 1, batch_size: int = 4) -> list[dict[str, float]]:
         pad_id = int(getattr(self.tokenizer, "pad_token_id", 0) or 0)
@@ -324,18 +526,24 @@ class KTOTrainer:
                     device=self.device,
                 )
                 t_batch = _pad_batch(seqs, pad_id, self.device)
-                pol_lp = _sequence_logprob(self.model, t_batch, p_lens)
-                with torch.no_grad():
-                    ref_lp = _sequence_logprob(self.ref_model, t_batch, p_lens)
-                kl_ref = (pol_lp - ref_lp).detach().mean().clamp(min=0.0)
-                kto_val = signs * self.beta * ((pol_lp - ref_lp) - kl_ref)
-                loss = (1.0 - torch.sigmoid(kto_val)).mean()
+                with self.amp.autocast():
+                    pol_lp = _sequence_logprob(self.model, t_batch, p_lens)
+                    with torch.no_grad():
+                        if self._use_adapter_bypass:
+                            with disable_adapters(self.model):
+                                ref_lp = _sequence_logprob(self.model, t_batch, p_lens)
+                        else:
+                            assert self.ref_model is not None
+                            ref_lp = _sequence_logprob(self.ref_model, t_batch, p_lens)
+                    kl_ref = (pol_lp - ref_lp).detach().mean().clamp(min=0.0)
+                    kto_val = signs * self.beta * ((pol_lp - ref_lp) - kl_ref)
+                    loss = (1.0 - torch.sigmoid(kto_val)).mean()
                 self.optimizer.zero_grad(set_to_none=True)
-                loss.backward()
-                self.optimizer.step()
+                self.amp.backward(loss)
+                self.amp.step(self.optimizer, self._params, max_grad_norm=1.0)
                 losses.append(float(loss.item()))
             history.append({"epoch": float(ep), "loss": sum(losses) / max(1, len(losses))})
         return history
 
 
-__all__ = ["DPOTrainer", "GRPOTrainer", "KTOTrainer", "SFTTrainer"]
+__all__ = ["DPOTrainer", "GRPOTrainer", "GSPOTrainer", "KTOTrainer", "SFTTrainer"]

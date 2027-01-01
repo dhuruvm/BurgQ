@@ -1,4 +1,4 @@
-"""Rust-backed SHA-256 verified zero-pickle checkpointing (BQCKPT02) with safe legacy support."""
+"""Rust-backed SHA-256 + Ed25519 verified zero-pickle checkpointing (`BQCKPT03` / `BQCKPT02`)."""
 
 from __future__ import annotations
 
@@ -42,7 +42,6 @@ def _encode_tensors(state_dict: dict[str, Any], prefix: str, manifest: dict[str,
             if dtype_name is None:
                 raise CheckpointIntegrityError(f"Unsupported tensor dtype '{t_cpu.dtype}' for key '{full_key}'")
             raw = bytes(t_cpu.reshape(-1).view(torch.uint8).numpy().tobytes())
-            # 64-byte align
             pad = (64 - (offset[0] % 64)) % 64
             if pad:
                 chunks.append(b"\x00" * pad)
@@ -58,7 +57,7 @@ def _encode_tensors(state_dict: dict[str, Any], prefix: str, manifest: dict[str,
             }
         else:
             raise CheckpointIntegrityError(
-                f"Non-tensor entry '{full_key}' ({type(val).__name__}) cannot be stored in zero-pickle BQCKPT02"
+                f"Non-tensor entry '{full_key}' ({type(val).__name__}) cannot be stored in zero-pickle BQCKPT"
             )
 
 
@@ -75,6 +74,8 @@ def _decode_tensors(manifest: dict[str, Any], data_bytes: bytes, prefix: str, ma
         start = int(entry["offset"])
         nbytes = int(entry["nbytes"])
         shape = [int(d) for d in entry["shape"]]
+        if start < 0 or nbytes < 0 or start + nbytes > len(mv):
+            raise CheckpointIntegrityError(f"Out-of-bounds tensor slice for '{full_key}'")
         if nbytes == 0:
             t = torch.empty(shape, dtype=dtype)
         else:
@@ -84,16 +85,15 @@ def _decode_tensors(manifest: dict[str, Any], data_bytes: bytes, prefix: str, ma
     return out
 
 
-def save_checkpoint(
-    path: str | Path,
+def _build_header_and_data(
     model: nn.Module,
     *,
     optimizer: Any | None = None,
     epoch: int = 0,
     metrics: dict[str, Any] | None = None,
     config: ExperimentConfig | None = None,
-) -> str:
-    """Persist model state, optimizer state, and metadata using zero-pickle BQCKPT02 format."""
+    fmt_tag: str = "burgq_checkpoint_v2",
+) -> tuple[str, bytes]:
     manifest: dict[str, Any] = {}
     chunks: list[bytes] = []
     offset = [0]
@@ -118,27 +118,60 @@ def save_checkpoint(
         }
 
     metadata = {
-        "format": "burgq_checkpoint_v2",
+        "format": fmt_tag,
         "epoch": int(epoch),
         "metrics": metrics or {},
         "config": config.to_dict() if config is not None else {},
         "provenance": ProvenanceRecord.capture(seed=config.seed if config else 42).to_dict(),
         "parameter_summary": model.parameter_summary() if hasattr(model, "parameter_summary") else {},
     }
-    header = {
-        "metadata": metadata,
-        "tensors": manifest,
-        "optimizer": opt_json,
-    }
-    data_region = b"".join(chunks)
+    header = {"metadata": metadata, "tensors": manifest, "optimizer": opt_json}
+    return json.dumps(header, sort_keys=True), b"".join(chunks)
+
+
+def save_checkpoint(
+    path: str | Path,
+    model: nn.Module,
+    *,
+    optimizer: Any | None = None,
+    epoch: int = 0,
+    metrics: dict[str, Any] | None = None,
+    config: ExperimentConfig | None = None,
+) -> str:
+    """Persist model state, optimizer state, and metadata using zero-pickle BQCKPT02 format."""
+    header_json, data_region = _build_header_and_data(
+        model, optimizer=optimizer, epoch=epoch, metrics=metrics, config=config, fmt_tag="burgq_checkpoint_v2"
+    )
     try:
-        return _burgq_core.save_verified_checkpoint_v2(
-            str(path),
-            json.dumps(header, sort_keys=True),
-            data_region,
-        )
+        return _burgq_core.save_verified_checkpoint_v2(str(path), header_json, data_region)
     except Exception as exc:
         raise CheckpointIntegrityError(f"Failed to save BQCKPT02 checkpoint: {exc}") from exc
+
+
+def generate_ed25519_keypair() -> tuple[str, str]:
+    """Generate `(signing_key_hex, verifying_key_hex)` using Rust `ed25519-dalek`."""
+    sk, vk = _burgq_core.py_generate_ed25519_keypair()
+    return str(sk), str(vk)
+
+
+def save_checkpoint_v3(
+    path: str | Path,
+    model: nn.Module,
+    *,
+    optimizer: Any | None = None,
+    epoch: int = 0,
+    metrics: dict[str, Any] | None = None,
+    config: ExperimentConfig | None = None,
+    signing_key_hex: str | None = None,
+) -> str:
+    """Persist checkpoint in `BQCKPT03` format with SHA-256 + optional Ed25519 signature."""
+    header_json, data_region = _build_header_and_data(
+        model, optimizer=optimizer, epoch=epoch, metrics=metrics, config=config, fmt_tag="burgq_checkpoint_v3"
+    )
+    try:
+        return _burgq_core.save_verified_checkpoint_v3(str(path), header_json, data_region, signing_key_hex)
+    except Exception as exc:
+        raise CheckpointIntegrityError(f"Failed to save BQCKPT03 checkpoint: {exc}") from exc
 
 
 def _peek_magic(path: str | Path) -> bytes:
@@ -147,34 +180,101 @@ def _peek_magic(path: str | Path) -> bytes:
 
 
 def inspect_checkpoint(path: str | Path, *, verify_hash: bool = True) -> dict[str, Any]:
-    """Verify SHA-256 integrity and return metadata without loading tensor bytes into Python."""
+    """Verify SHA-256 integrity (and Ed25519 presence) without loading tensor bytes into Python."""
     p = Path(path)
     try:
         magic = _peek_magic(p)
-        if magic == b"BQCKPT02":
-            magic_str, header_json, digest, total_bytes = _burgq_core.inspect_verified_checkpoint_v2(
-                str(p), bool(verify_hash)
-            )
+        if magic in (b"BQCKPT03", b"BQCKPT02"):
+            if magic == b"BQCKPT03":
+                magic_str, header_json, digest, total_bytes, signed = _burgq_core.inspect_verified_checkpoint_v3(
+                    str(p), bool(verify_hash)
+                )
+            else:
+                magic_str, header_json, digest, total_bytes = _burgq_core.inspect_verified_checkpoint_v2(
+                    str(p), bool(verify_hash)
+                )
+                signed = False
             header = json.loads(header_json)
             tensors = header.get("tensors", {})
             return {
                 "format": magic_str,
                 "sha256": digest,
+                "signed": bool(signed),
                 "metadata": header.get("metadata", {}),
                 "num_tensors": len(tensors),
                 "total_bytes": int(total_bytes),
                 "buffers": {k: int(v["nbytes"]) for k, v in tensors.items()},
             }
-        # Legacy BQCKPT01 inspection (never unpickles!)
         meta_json, buffers, digest = _burgq_core.load_verified_checkpoint(str(p))
         return {
             "format": "BQCKPT01",
             "sha256": digest,
+            "signed": False,
             "metadata": json.loads(meta_json),
             "buffers": {k: len(v) for k, v in buffers.items()},
         }
     except Exception as exc:
         raise CheckpointIntegrityError(str(exc)) from exc
+
+
+def _restore_from_header_and_data(
+    model: nn.Module,
+    header_json: str,
+    data_bytes: bytes,
+    optimizer: Any | None,
+    map_location: str | torch.device,
+) -> dict[str, Any]:
+    header = json.loads(header_json)
+    manifest = header.get("tensors", {})
+    state = _decode_tensors(manifest, data_bytes, "model.", map_location)
+    model.load_state_dict(state)
+
+    opt_json = header.get("optimizer")
+    if optimizer is not None and opt_json is not None:
+        rebuilt_state: dict[int, dict[str, Any]] = {}
+        for pid_str, pstate in opt_json.get("state", {}).items():
+            pid = int(pid_str)
+            rebuilt_state[pid] = {}
+            for sk, sv in pstate.items():
+                if isinstance(sv, dict) and "__tensor_key__" in sv:
+                    t_key = sv["__tensor_key__"]
+                    entry = manifest[t_key]
+                    dtype = _NAME_TO_DTYPE[entry["dtype"]]
+                    start = int(entry["offset"])
+                    nbytes = int(entry["nbytes"])
+                    shape = [int(d) for d in entry["shape"]]
+                    arr = np.frombuffer(memoryview(data_bytes)[start : start + nbytes], dtype=np.uint8).copy()
+                    rebuilt_state[pid][sk] = torch.from_numpy(arr).view(dtype).reshape(shape).to(device=map_location)
+                else:
+                    rebuilt_state[pid][sk] = sv
+        optimizer.load_state_dict({"param_groups": opt_json["param_groups"], "state": rebuilt_state})
+    return header
+
+
+def load_checkpoint_v3(
+    path: str | Path,
+    model: nn.Module,
+    *,
+    optimizer: Any | None = None,
+    map_location: str | torch.device = "cpu",
+    expected_pubkey_hex: str | None = None,
+) -> dict[str, Any]:
+    """Load and verify a `BQCKPT03` (or `BQCKPT02`) checkpoint with optional Ed25519 pubkey enforcement."""
+    p = Path(path)
+    try:
+        header_json, data_bytes, digest, pubkey_hex = _burgq_core.load_verified_checkpoint_v3(
+            str(p), expected_pubkey_hex
+        )
+    except Exception as exc:
+        raise CheckpointIntegrityError(str(exc)) from exc
+    header = _restore_from_header_and_data(model, header_json, data_bytes, optimizer, map_location)
+    magic = _peek_magic(p).decode("ascii", errors="replace")
+    return {
+        "format": magic,
+        "sha256": digest,
+        "pubkey_hex": pubkey_hex,
+        "metadata": header.get("metadata", {}),
+    }
 
 
 def load_checkpoint(
@@ -184,58 +284,34 @@ def load_checkpoint(
     optimizer: Any | None = None,
     map_location: str | torch.device = "cpu",
     allow_unsafe_pickle: bool = False,
+    expected_pubkey_hex: str | None = None,
 ) -> dict[str, Any]:
-    """Verify SHA-256 integrity and restore model/optimizer state without pickle on BQCKPT02."""
+    """Verify SHA-256 (and optional Ed25519) integrity and restore `BQCKPT03`/`BQCKPT02` without pickle."""
     p = Path(path)
     try:
         magic = _peek_magic(p)
     except Exception as exc:
         raise CheckpointIntegrityError(str(exc)) from exc
 
+    if magic == b"BQCKPT03":
+        return load_checkpoint_v3(
+            p, model, optimizer=optimizer, map_location=map_location, expected_pubkey_hex=expected_pubkey_hex
+        )
+
     if magic == b"BQCKPT02":
+        if expected_pubkey_hex is not None:
+            raise CheckpointIntegrityError("BQCKPT02 checkpoint is unsigned; expected_pubkey_hex requires BQCKPT03.")
         try:
             header_json, data_bytes, digest = _burgq_core.load_verified_checkpoint_v2(str(p))
         except Exception as exc:
             raise CheckpointIntegrityError(str(exc)) from exc
-        header = json.loads(header_json)
-        manifest = header.get("tensors", {})
-        state = _decode_tensors(manifest, data_bytes, "model.", map_location)
-        model.load_state_dict(state)
+        header = _restore_from_header_and_data(model, header_json, data_bytes, optimizer, map_location)
+        return {"format": "BQCKPT02", "sha256": digest, "metadata": header.get("metadata", {})}
 
-        opt_json = header.get("optimizer")
-        if optimizer is not None and opt_json is not None:
-            rebuilt_state: dict[int, dict[str, Any]] = {}
-            for pid_str, pstate in opt_json.get("state", {}).items():
-                pid = int(pid_str)
-                rebuilt_state[pid] = {}
-                for sk, sv in pstate.items():
-                    if isinstance(sv, dict) and "__tensor_key__" in sv:
-                        t_key = sv["__tensor_key__"]
-                        entry = manifest[t_key]
-                        dtype = _NAME_TO_DTYPE[entry["dtype"]]
-                        start = int(entry["offset"])
-                        nbytes = int(entry["nbytes"])
-                        shape = [int(d) for d in entry["shape"]]
-                        arr = np.frombuffer(memoryview(data_bytes)[start : start + nbytes], dtype=np.uint8).copy()
-                        rebuilt_state[pid][sk] = torch.from_numpy(arr).view(dtype).reshape(shape).to(device=map_location)
-                    else:
-                        rebuilt_state[pid][sk] = sv
-            optimizer.load_state_dict({
-                "param_groups": opt_json["param_groups"],
-                "state": rebuilt_state,
-            })
-
-        return {
-            "format": "BQCKPT02",
-            "sha256": digest,
-            "metadata": header.get("metadata", {}),
-        }
-
-    # Legacy BQCKPT01 (pickle-based) strictly rejected unless explicitly opted in
     if not allow_unsafe_pickle:
         raise CheckpointIntegrityError(
             "Refusing to load legacy pickle-based BQCKPT01 checkpoint without allow_unsafe_pickle=True. "
-            "Re-save the checkpoint in v1.0 zero-pickle BQCKPT02 format."
+            "Re-save the checkpoint in zero-pickle BQCKPT03/BQCKPT02 format."
         )
     try:
         meta_json, buffers, digest = _burgq_core.load_verified_checkpoint(str(p))
@@ -246,11 +322,7 @@ def load_checkpoint(
     if optimizer is not None and "optimizer_state_dict" in buffers:
         opt_state = torch.load(io.BytesIO(buffers["optimizer_state_dict"]), map_location=map_location, weights_only=False)
         optimizer.load_state_dict(opt_state)
-    return {
-        "format": "BQCKPT01",
-        "sha256": digest,
-        "metadata": json.loads(meta_json),
-    }
+    return {"format": "BQCKPT01", "sha256": digest, "metadata": json.loads(meta_json)}
 
 
 def save_state_dict_v2(
@@ -285,3 +357,15 @@ def load_state_dict_v2(
     header = json.loads(header_json)
     state = _decode_tensors(header.get("tensors", {}), data_bytes, "adapter.", map_location)
     return state, header.get("metadata", {}), digest
+
+
+__all__ = [
+    "generate_ed25519_keypair",
+    "inspect_checkpoint",
+    "load_checkpoint",
+    "load_checkpoint_v3",
+    "load_state_dict_v2",
+    "save_checkpoint",
+    "save_checkpoint_v3",
+    "save_state_dict_v2",
+]

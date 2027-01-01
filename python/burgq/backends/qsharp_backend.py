@@ -15,6 +15,7 @@ from burgq.errors import BackendError, BackendUnavailableError, CompilerError
 
 _QSHARP_LOCK = threading.Lock()
 _QSHARP_INITIALIZED_ROOT: str | None = None
+_QSHARP_INITIALIZED_THREAD: int | None = None
 _QSHARP_LIVE_REGISTERS: set[int] = set()
 
 
@@ -35,7 +36,7 @@ def _import_qsharp() -> Any:
 
 
 def _ensure_qsharp_initialized(qsharp_mod: Any, target_profile: str = "unrestricted") -> None:
-    global _QSHARP_INITIALIZED_ROOT
+    global _QSHARP_INITIALIZED_ROOT, _QSHARP_INITIALIZED_THREAD
     root = str(find_qsharp_project_root())
     profile_map = {
         "unrestricted": qsharp_mod.TargetProfile.Unrestricted,
@@ -45,9 +46,11 @@ def _ensure_qsharp_initialized(qsharp_mod: Any, target_profile: str = "unrestric
     }
     target = profile_map.get(target_profile.lower(), qsharp_mod.TargetProfile.Unrestricted)
     key = f"{root}::{target_profile.lower()}"
-    if _QSHARP_INITIALIZED_ROOT != key:
+    tid = threading.get_ident()
+    if _QSHARP_INITIALIZED_ROOT != key or _QSHARP_INITIALIZED_THREAD != tid:
         qsharp_mod.init(project_root=root, target_profile=target)
         _QSHARP_INITIALIZED_ROOT = key
+        _QSHARP_INITIALIZED_THREAD = tid
         _QSHARP_LIVE_REGISTERS.clear()
 
 
@@ -237,11 +240,12 @@ class QSharpBackend(QuantumBackend):
                     # Reuse one allocated register per qubit count inside the session so we don't
                     # reload the Q# project on every sample/parameter-shift evaluation.
                     # Only ONE register may be live at a time so DumpMachine() reflects exact dimension 2^n_q.
-                    global _QSHARP_INITIALIZED_ROOT
+                    global _QSHARP_INITIALIZED_ROOT, _QSHARP_INITIALIZED_THREAD
                     if _QSHARP_LIVE_REGISTERS != {n_q}:
                         root = str(find_qsharp_project_root())
                         qsharp.init(project_root=root, target_profile=qsharp.TargetProfile.Unrestricted)
                         _QSHARP_INITIALIZED_ROOT = f"{root}::unrestricted"
+                        _QSHARP_INITIALIZED_THREAD = threading.get_ident()
                         _QSHARP_LIVE_REGISTERS.clear()
                         qsharp.eval(f"use qs = Qubit[{n_q}];")
                         _QSHARP_LIVE_REGISTERS.add(n_q)

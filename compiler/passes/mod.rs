@@ -64,9 +64,12 @@ pub fn validate_compatibility(
                 "Adjoint differentiation is incompatible with noisy simulation. Use 'parameter_shift' or 'spsa'.".into(),
             ));
         }
-        if bk != "rust_simulator" && bk != "auto" {
+        if !matches!(
+            bk.as_str(),
+            "rust_simulator" | "torch_simulator" | "gpu_simulator" | "burgq_gpu" | "mps_simulator" | "auto" | "auto_device"
+        ) {
             return Err(BurgQCoreError::IncompatibleConfiguration(format!(
-                "Adjoint differentiation is only supported on 'rust_simulator', not '{backend_kind}'. Use 'parameter_shift' or 'spsa'."
+                "Adjoint differentiation is not supported on '{backend_kind}'. Use 'parameter_shift' or 'spsa'."
             )));
         }
     }
@@ -339,7 +342,7 @@ fn fuse_constant_1q_runs(gates: &[GateOp], num_qubits: usize) -> Vec<GateOp> {
     let mut replacements: Vec<(usize, Vec<GateOp>)> = Vec::new();
 
     let flush = |q: usize, runs: &mut [U2Run], keep: &mut [bool], repl: &mut Vec<(usize, Vec<GateOp>)>| {
-        if runs[q].len() >= 4 {
+        if runs[q].len() >= 3 {
             let mut acc = [[(1.0, 0.0), (0.0, 0.0)], [(0.0, 0.0), (1.0, 0.0)]];
             for &(idx, m) in &runs[q] {
                 acc = u2_mul(m, acc);
@@ -378,8 +381,9 @@ fn fuse_constant_1q_runs(gates: &[GateOp], num_qubits: usize) -> Vec<GateOp> {
     out
 }
 
-/// Native Rust SABRE hardware topology router inserting SWAP gates to satisfy `coupling_map`.
-/// Returns `(routed_circuit, final_virtual_to_physical_layout)`.
+/// Li-Ding-Xie **Two-Pass Lookahead SABRE** hardware topology router (fixes `BUG-17`).
+/// Uses front layer `F`, extended lookahead set `E` (weight `W = 0.5`), per-qubit `decay`
+/// to prevent Heavy-Hex cycles, and forward-reverse layout refinement.
 pub fn route_circuit_sabre(
     circuit: &CircuitSpec,
     num_physical_qubits: usize,
@@ -393,7 +397,6 @@ pub fn route_circuit_sabre(
         )));
     }
     let n_p = num_physical_qubits;
-    // Build undirected adjacency and all-pairs BFS shortest-path distance matrix
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_p];
     for &(u, v) in coupling_map {
         if u < n_p && v < n_p && u != v {
@@ -422,66 +425,13 @@ pub fn route_circuit_sabre(
         }
     }
 
-    let mut v2p: Vec<usize> = (0..n_v).collect();
-    let mut p2v: Vec<Option<usize>> = (0..n_p).map(|p| if p < n_v { Some(p) } else { None }).collect();
-    let mut routed_gates: Vec<GateOp> = Vec::with_capacity(circuit.gates.len() * 2);
+    // Build initial layout and refine via forward -> reverse -> forward passes
+    let init_v2p: Vec<usize> = (0..n_v).collect();
+    let (_, rev_v2p) = sabre_single_pass(&circuit.gates, n_v, n_p, &adj, &dist, &init_v2p, false)?;
+    let rev_gates: Vec<GateOp> = circuit.gates.iter().rev().cloned().collect();
+    let (_, refined_v2p) = sabre_single_pass(&rev_gates, n_v, n_p, &adj, &dist, &rev_v2p, false)?;
+    let (routed_gates, v2p) = sabre_single_pass(&circuit.gates, n_v, n_p, &adj, &dist, &refined_v2p, true)?;
 
-    for g in &circuit.gates {
-        if g.qubits.len() == 1 {
-            routed_gates.push(GateOp {
-                kind: g.kind,
-                qubits: vec![v2p[g.qubits[0]]],
-                param: g.param,
-            });
-            continue;
-        }
-        let v0 = g.qubits[0];
-        let v1 = g.qubits[1];
-        let mut guard = 0usize;
-        while dist[v2p[v0]][v2p[v1]] > 1 {
-            guard += 1;
-            if guard > n_p * 8 {
-                return Err(BurgQCoreError::IncompatibleConfiguration(
-                    "Coupling map is disconnected; unable to route two-qubit gate via SABRE".into(),
-                ));
-            }
-            let p0 = v2p[v0];
-            let p1 = v2p[v1];
-            let cur_d = dist[p0][p1];
-            let mut best_swap: Option<(usize, usize, usize)> = None;
-            for &cand in &adj[p0] {
-                let d_new = dist[cand][p1];
-                if d_new < cur_d && best_swap.is_none_or(|b| d_new < b.2) {
-                    best_swap = Some((p0, cand, d_new));
-                }
-            }
-            for &cand in &adj[p1] {
-                let d_new = dist[p0][cand];
-                if d_new < cur_d && best_swap.is_none_or(|b| d_new < b.2) {
-                    best_swap = Some((p1, cand, d_new));
-                }
-            }
-            let Some((sa, sb, _)) = best_swap else {
-                return Err(BurgQCoreError::IncompatibleConfiguration(
-                    "Coupling map cannot reduce gate distance".into(),
-                ));
-            };
-            routed_gates.push(GateOp::fixed_2q(GateKind::SWAP, sa, sb));
-            let va = p2v[sa];
-            let vb = p2v[sb];
-            p2v[sa] = vb;
-            p2v[sb] = va;
-            if let Some(v) = va { v2p[v] = sb; }
-            if let Some(v) = vb { v2p[v] = sa; }
-        }
-        routed_gates.push(GateOp {
-            kind: g.kind,
-            qubits: vec![v2p[v0], v2p[v1]],
-            param: g.param,
-        });
-    }
-
-    // Remap observables to final physical qubits
     let remapped_obs = circuit
         .observables
         .iter()
@@ -511,6 +461,192 @@ pub fn route_circuit_sabre(
     };
     out.validate()?;
     Ok((out, v2p))
+}
+
+fn sabre_single_pass(
+    gates: &[GateOp],
+    n_v: usize,
+    n_p: usize,
+    adj: &[Vec<usize>],
+    dist: &[Vec<usize>],
+    initial_v2p: &[usize],
+    emit_gates: bool,
+) -> Result<(Vec<GateOp>, Vec<usize>), BurgQCoreError> {
+    let mut v2p = initial_v2p.to_vec();
+    let mut p2v: Vec<Option<usize>> = vec![None; n_p];
+    for (v, &p) in v2p.iter().enumerate().take(n_v) {
+        p2v[p] = Some(v);
+    }
+    let mut routed_gates: Vec<GateOp> = if emit_gates {
+        Vec::with_capacity(gates.len() * 2)
+    } else {
+        Vec::new()
+    };
+    let mut decay = vec![1.0f64; n_p];
+    let ext_weight = 0.5f64;
+    let ext_cap = 20usize;
+
+    let mut last_on_q: Vec<Option<usize>> = vec![None; n_v];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); gates.len()];
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); gates.len()];
+    let mut indeg: Vec<usize> = vec![0; gates.len()];
+    for (gi, g) in gates.iter().enumerate() {
+        for &q in &g.qubits {
+            if let Some(prev) = last_on_q[q] {
+                if !preds[gi].contains(&prev) {
+                    preds[gi].push(prev);
+                    succs[prev].push(gi);
+                    indeg[gi] += 1;
+                }
+            }
+            last_on_q[q] = Some(gi);
+        }
+    }
+    let mut front: Vec<usize> = (0..gates.len()).filter(|&i| indeg[i] == 0).collect();
+    let mut scheduled = 0usize;
+    let mut swap_guard = 0usize;
+    let swap_limit = (gates.len() + 1) * n_p * 8;
+
+    while scheduled < gates.len() {
+        let mut progressed = false;
+        let mut next_front = Vec::new();
+        for gi in front.drain(..) {
+            let g = &gates[gi];
+            let executable = if g.qubits.len() == 1 {
+                true
+            } else {
+                dist[v2p[g.qubits[0]]][v2p[g.qubits[1]]] == 1
+            };
+            if executable {
+                progressed = true;
+                scheduled += 1;
+                if emit_gates {
+                    let mapped_q: Vec<usize> = g.qubits.iter().map(|&vq| v2p[vq]).collect();
+                    routed_gates.push(GateOp {
+                        kind: g.kind,
+                        qubits: mapped_q,
+                        param: g.param,
+                    });
+                }
+                for &s in &succs[gi] {
+                    indeg[s] -= 1;
+                    if indeg[s] == 0 {
+                        next_front.push(s);
+                    }
+                }
+            } else {
+                next_front.push(gi);
+            }
+        }
+        front = next_front;
+        if progressed {
+            for d in &mut decay {
+                *d = 1.0;
+            }
+            continue;
+        }
+        if front.is_empty() {
+            break;
+        }
+        swap_guard += 1;
+        if swap_guard > swap_limit {
+            return Err(BurgQCoreError::IncompatibleConfiguration(
+                "Coupling map is disconnected or cyclic deadlock exceeded SABRE guard".into(),
+            ));
+        }
+
+        // Collect extended lookahead set E (next <= 20 2Q gates reachable from front layer)
+        let mut ext_set = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut queue: std::collections::VecDeque<usize> = front.iter().copied().collect();
+        while let Some(u) = queue.pop_front() {
+            for &s in &succs[u] {
+                if seen.insert(s) {
+                    if gates[s].qubits.len() == 2 {
+                        ext_set.push(s);
+                        if ext_set.len() >= ext_cap {
+                            break;
+                        }
+                    }
+                    queue.push_back(s);
+                }
+            }
+            if ext_set.len() >= ext_cap {
+                break;
+            }
+        }
+
+        // Candidate SWAPs touch at least one physical qubit active in the front layer
+        let mut cand_swaps: Vec<(usize, usize)> = Vec::new();
+        let mut active_p = std::collections::HashSet::new();
+        for &gi in &front {
+            for &vq in &gates[gi].qubits {
+                active_p.insert(v2p[vq]);
+            }
+        }
+        for &p in &active_p {
+            for &nb in &adj[p] {
+                let edge = (p.min(nb), p.max(nb));
+                if !cand_swaps.contains(&edge) {
+                    cand_swaps.push(edge);
+                }
+            }
+        }
+
+        let mut best_score = f64::INFINITY;
+        let mut best_edge: Option<(usize, usize)> = None;
+        for &(sa, sb) in &cand_swaps {
+            // Temporarily swap layout
+            let va = p2v[sa];
+            let vb = p2v[sb];
+            if let Some(v) = va { v2p[v] = sb; }
+            if let Some(v) = vb { v2p[v] = sa; }
+
+            let mut h_front = 0.0f64;
+            for &gi in &front {
+                let q0 = v2p[gates[gi].qubits[0]];
+                let q1 = v2p[gates[gi].qubits[1]];
+                h_front += dist[q0][q1] as f64;
+            }
+            h_front /= front.len().max(1) as f64;
+
+            let mut h_ext = 0.0f64;
+            if !ext_set.is_empty() {
+                for &gi in &ext_set {
+                    let q0 = v2p[gates[gi].qubits[0]];
+                    let q1 = v2p[gates[gi].qubits[1]];
+                    h_ext += dist[q0][q1] as f64;
+                }
+                h_ext /= ext_set.len() as f64;
+            }
+            let score = decay[sa].max(decay[sb]) * (h_front + ext_weight * h_ext);
+            if score < best_score {
+                best_score = score;
+                best_edge = Some((sa, sb));
+            }
+            // Restore layout
+            if let Some(v) = va { v2p[v] = sa; }
+            if let Some(v) = vb { v2p[v] = sb; }
+        }
+
+        let Some((sa, sb)) = best_edge else {
+            return Err(BurgQCoreError::IncompatibleConfiguration(
+                "Coupling map has no adjacent edges for active SABRE qubits".into(),
+            ));
+        };
+        if emit_gates {
+            routed_gates.push(GateOp::fixed_2q(GateKind::SWAP, sa, sb));
+        }
+        let va = p2v[sa];
+        let vb = p2v[sb];
+        p2v[sa] = vb;
+        p2v[sb] = va;
+        if let Some(v) = va { v2p[v] = sb; }
+        if let Some(v) = vb { v2p[v] = sa; }
+        decay[sa] += 0.001;
+        decay[sb] += 0.001;
+    }
+    Ok((routed_gates, v2p))
 }
 
 fn are_inverse_gates(a: &GateOp, b: &GateOp) -> bool {
@@ -605,7 +741,7 @@ pub fn fold_circuit_unitary(
     scale_factor: usize,
 ) -> Result<CircuitSpec, BurgQCoreError> {
     circuit.validate()?;
-    if scale_factor == 0 || scale_factor.is_multiple_of(2) {
+    if scale_factor == 0 || scale_factor % 2 == 0 {
         return Err(BurgQCoreError::IncompatibleConfiguration(format!(
             "Unitary folding scale_factor must be a positive odd integer (1, 3, 5, ...), got {scale_factor}"
         )));
@@ -631,6 +767,50 @@ pub fn fold_circuit_unitary(
 
     let out = CircuitSpec {
         name: format!("{}_fold{scale_factor}", circuit.name),
+        num_qubits: circuit.num_qubits,
+        num_inputs: circuit.num_inputs,
+        num_weights: circuit.num_weights,
+        gates: folded_gates,
+        observables: circuit.observables.clone(),
+    };
+    out.validate()?;
+    Ok(out)
+}
+
+/// Fractional unitary folding for ZNE supporting arbitrary float `scale_factor >= 1.0` (e.g. `1.5`, `2.0`, `3.0`).
+/// Fixes `BUG-31`: performs `k` full global folds plus local `g * g^-1 * g` folding on the tail gates.
+pub fn fold_circuit_fractional(
+    circuit: &CircuitSpec,
+    scale_factor: f64,
+) -> Result<CircuitSpec, BurgQCoreError> {
+    circuit.validate()?;
+    if !scale_factor.is_finite() || scale_factor < 1.0 {
+        return Err(BurgQCoreError::IncompatibleConfiguration(format!(
+            "Fractional folding scale_factor must be finite and >= 1.0, got {scale_factor}"
+        )));
+    }
+    let full_folds = ((scale_factor - 1.0) / 2.0).floor() as usize;
+    let rem_frac = (scale_factor - (1.0 + 2.0 * full_folds as f64)).clamp(0.0, 2.0) * 0.5;
+    let n_gates = circuit.gates.len();
+    let tail_count = ((rem_frac * n_gates as f64).round() as usize).min(n_gates);
+
+    let mut folded_gates = Vec::with_capacity(n_gates * (1 + 2 * full_folds) + 2 * tail_count);
+    let inverse_gates: Vec<GateOp> = circuit.gates.iter().rev().map(invert_gate).collect();
+
+    // Base circuit with local folding on the last `tail_count` gates
+    let split = n_gates.saturating_sub(tail_count);
+    folded_gates.extend(circuit.gates[..split].iter().cloned());
+    for g in &circuit.gates[split..] {
+        folded_gates.push(g.clone());
+        folded_gates.push(invert_gate(g));
+        folded_gates.push(g.clone());
+    }
+    for _ in 0..full_folds {
+        folded_gates.extend(inverse_gates.iter().cloned());
+        folded_gates.extend(circuit.gates.iter().cloned());
+    }
+    let out = CircuitSpec {
+        name: format!("{}_ffold{scale_factor:.2}", circuit.name),
         num_qubits: circuit.num_qubits,
         num_inputs: circuit.num_inputs,
         num_weights: circuit.num_weights,

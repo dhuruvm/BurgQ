@@ -1,21 +1,26 @@
 use burgq_backends::{aggregate_pauli_bitstrings, validate_coupling_map};
-use burgq_compiler::frontend::parse_observable;
+use burgq_compiler::frontend::{parse_observable, parse_openqasm3};
 use burgq_compiler::{
-    build_circuit_template, emit_mlir, fold_circuit_unitary, lower_to_openqasm3,
-    lower_to_openqasm3_symbolic, lower_to_parametric_qir, lower_to_qsharp_qir_source,
-    lower_to_qsharp_tape, optimize_circuit, route_circuit_sabre, validate_compatibility,
-    BarrenPlateauRisk, BhirModule,
+    build_circuit_template, emit_mlir, fold_circuit_fractional, fold_circuit_unitary,
+    lower_to_openqasm3, lower_to_openqasm3_symbolic, lower_to_parametric_qir,
+    lower_to_qsharp_qir_source, lower_to_qsharp_tape, optimize_circuit, route_circuit_sabre,
+    validate_compatibility, BarrenPlateauRisk, BhirModule,
 };
-use burgq_clifford::{simulate_clifford_expectation, MAX_CLIFFORD_QUBITS};
+use burgq_clifford::{
+    sample_clifford_measurements, sample_qec_syndromes, simulate_clifford_expectation,
+};
+use burgq_gpu::{
+    execute_contiguous_sv_forward, execute_contiguous_sv_vjp, gpu_engine_info, MAX_GPU_QUBITS,
+};
 use burgq_core::{
     BurgQCoreError, CircuitSpec, ExecutionMetadata, GateKind, GateOp, GradientMethod, NoiseConfig,
-    Observable, ParamExpr, Pauli, PauliTerm, MAX_DENSITY_MATRIX_QUBITS, MAX_MPS_QUBITS,
-    MAX_SIMULATOR_QUBITS,
+    Observable, ParamExpr, Pauli, PauliTerm, MAX_CLIFFORD_QUBITS, MAX_DENSITY_MATRIX_QUBITS,
+    MAX_MPS_QUBITS, MAX_SIMULATOR_QUBITS,
 };
 use burgq_graph::{HybridGraph, NodeKind};
 use burgq_memory::{
     clear_expectation_cache, clear_thread_arena, memory_stats, reset_stats, set_memory_budget_bytes,
-    topk_cosine_f32,
+    topk_cosine_f32, HnswIndex,
 };
 use burgq_mps::{execute_mps_batch_forward, execute_mps_batch_vjp};
 use burgq_runtime::{
@@ -24,7 +29,9 @@ use burgq_runtime::{
 };
 use burgq_scheduler::worker_count;
 use burgq_serialization::{
-    inspect_checkpoint_v2, load_checkpoint, load_checkpoint_v2, save_checkpoint, save_checkpoint_v2,
+    generate_ed25519_keypair, inspect_checkpoint_any, inspect_checkpoint_v2, load_checkpoint,
+    load_checkpoint_v2, load_checkpoint_v3, quantize_ggml_f32, save_checkpoint, save_checkpoint_v2,
+    save_checkpoint_v3,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -398,6 +405,17 @@ impl PyCircuitSpec {
         Ok(PyCircuitSpec { inner: folded })
     }
 
+    fn fold_fractional(&self, scale_factor: f64) -> PyResult<PyCircuitSpec> {
+        let folded = fold_circuit_fractional(&self.inner, scale_factor).map_err(to_py_err)?;
+        Ok(PyCircuitSpec { inner: folded })
+    }
+
+    #[staticmethod]
+    fn from_openqasm3(source: &str) -> PyResult<Self> {
+        let inner = parse_openqasm3(source).map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
     fn validate_for<'py>(
         &self,
         py: Python<'py>,
@@ -620,14 +638,15 @@ impl PyHybridGraph {
 }
 
 fn decode_f64_le(bytes: &[u8], label: &str) -> PyResult<Vec<f64>> {
-    if !bytes.len().is_multiple_of(8) {
+    if bytes.len() % 8 != 0 {
         return Err(PyValueError::new_err(format!(
             "{label} byte length ({}) must be a multiple of 8",
             bytes.len()
         )));
     }
     let mut out = Vec::with_capacity(bytes.len() / 8);
-    for &arr in bytes.as_chunks::<8>().0 {
+    for chunk in bytes.chunks_exact(8) {
+        let arr: [u8; 8] = chunk.try_into().unwrap();
         out.push(f64::from_le_bytes(arr));
     }
     Ok(out)
@@ -830,7 +849,7 @@ fn run_mps_forward(
 }
 
 #[pyfunction]
-#[pyo3(signature = (circuit, batch_inputs, weights, grad_outputs, compute_input_grad=true, max_bond_dim=32, cutoff=1e-10, seed=42))]
+#[pyo3(signature = (circuit, batch_inputs, weights, grad_outputs, compute_input_grad=true, max_bond_dim=32, cutoff=1e-10, seed=42, method="parameter_shift", epsilon=1e-6, perturbation=0.05, spsa_samples=4))]
 #[allow(clippy::too_many_arguments)]
 fn run_mps_vjp(
     py: Python<'_>,
@@ -842,7 +861,12 @@ fn run_mps_vjp(
     max_bond_dim: usize,
     cutoff: f64,
     seed: u64,
+    method: &str,
+    epsilon: f64,
+    perturbation: f64,
+    spsa_samples: usize,
 ) -> PyResult<PyVjpResult> {
+    let gm = parse_gradient_method(method, epsilon, perturbation, spsa_samples)?;
     let c = circuit.inner.clone();
     let (gw, gx, meta) = py
         .allow_threads(|| {
@@ -851,7 +875,7 @@ fn run_mps_vjp(
                 &batch_inputs,
                 &weights,
                 &grad_outputs,
-                GradientMethod::ParameterShift,
+                gm,
                 compute_input_grad,
                 max_bond_dim,
                 cutoff,
@@ -999,6 +1023,8 @@ fn get_memory_stats<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("max_budget_bytes", s.max_budget_bytes)?;
     d.set_item("max_budget_mb", s.max_budget_bytes as f64 / (1024.0 * 1024.0))?;
     d.set_item("active_bytes", s.active_bytes)?;
+    d.set_item("arena_resident_bytes", s.arena_resident_bytes)?;
+    d.set_item("arena_resident_mb", s.arena_resident_bytes as f64 / (1024.0 * 1024.0))?;
     d.set_item("peak_bytes", s.peak_bytes)?;
     d.set_item("peak_mb", s.peak_bytes as f64 / (1024.0 * 1024.0))?;
     d.set_item("pooled_reuses", s.pooled_reuses)?;
@@ -1035,17 +1061,199 @@ fn run_clifford_forward(
 }
 
 fn decode_f32_le(bytes: &[u8], label: &str) -> PyResult<Vec<f32>> {
-    if !bytes.len().is_multiple_of(4) {
+    if bytes.len() % 4 != 0 {
         return Err(PyValueError::new_err(format!(
             "{label} byte length ({}) must be a multiple of 4",
             bytes.len()
         )));
     }
     let mut out = Vec::with_capacity(bytes.len() / 4);
-    for &arr in bytes.as_chunks::<4>().0 {
+    for chunk in bytes.chunks_exact(4) {
+        let arr: [u8; 4] = chunk.try_into().unwrap();
         out.push(f32::from_le_bytes(arr));
     }
     Ok(out)
+}
+
+#[pyclass(name = "RustHnswIndex")]
+pub struct PyHnswIndex {
+    inner: HnswIndex,
+}
+
+#[pymethods]
+impl PyHnswIndex {
+    #[new]
+    #[pyo3(signature = (dim, m=16, ef_construction=128, seed=42))]
+    fn new(dim: usize, m: usize, ef_construction: usize, seed: u64) -> Self {
+        Self {
+            inner: HnswIndex::new(dim, m, ef_construction, seed),
+        }
+    }
+
+    fn insert_batch_bytes(&mut self, vectors_bytes: &[u8], n_vecs: usize) -> PyResult<()> {
+        let vecs = decode_f32_le(vectors_bytes, "vectors_bytes")?;
+        self.inner.insert_batch(&vecs, n_vecs).map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (queries_bytes, n_queries, top_k=4, ef_search=64))]
+    fn search_batch_bytes(
+        &self,
+        py: Python<'_>,
+        queries_bytes: &[u8],
+        n_queries: usize,
+        top_k: usize,
+        ef_search: usize,
+    ) -> PyResult<(Vec<u32>, Vec<f32>)> {
+        let qs = decode_f32_le(queries_bytes, "queries_bytes")?;
+        Ok(py.allow_threads(|| self.inner.search_batch(&qs, n_queries, top_k, ef_search)))
+    }
+
+    fn clear(&mut self) {
+        self.inner.clear();
+    }
+
+    #[getter]
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    #[getter]
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (circuit, shots=1024, seed=42))]
+fn clifford_measure_circuit(
+    py: Python<'_>,
+    circuit: &PyCircuitSpec,
+    shots: usize,
+    seed: u64,
+) -> PyResult<Vec<Vec<u8>>> {
+    let c = circuit.inner.clone();
+    py.allow_threads(|| sample_clifford_measurements(&c, shots, seed))
+        .map_err(to_py_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (code_kind, size_param, rounds=1, phys_error_rate=0.005, shots=1024, seed=42))]
+fn py_sample_qec_syndromes<'py>(
+    py: Python<'py>,
+    code_kind: &str,
+    size_param: usize,
+    rounds: usize,
+    phys_error_rate: f64,
+    shots: usize,
+    seed: u64,
+) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>, usize, usize)> {
+    let kind = code_kind.to_string();
+    let (dets, logs, n_det, n_log) = py
+        .allow_threads(|| sample_qec_syndromes(&kind, size_param, rounds, phys_error_rate, shots, seed))
+        .map_err(to_py_err)?;
+    Ok((PyBytes::new(py, &dets), PyBytes::new(py, &logs), n_det, n_log))
+}
+
+#[pyfunction]
+fn py_generate_ed25519_keypair() -> (String, String) {
+    generate_ed25519_keypair()
+}
+
+#[pyfunction]
+#[pyo3(signature = (path, header_json, data_region, signing_key_hex=None))]
+fn save_verified_checkpoint_v3(
+    py: Python<'_>,
+    path: String,
+    header_json: String,
+    data_region: &[u8],
+    signing_key_hex: Option<String>,
+) -> PyResult<(String, Option<String>)> {
+    let bytes = data_region.to_vec();
+    py.allow_threads(|| save_checkpoint_v3(path, &header_json, &bytes, signing_key_hex.as_deref()))
+        .map_err(to_py_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (path, verify_hash=true, expected_pubkey_hex=None))]
+fn inspect_verified_checkpoint_v3(
+    py: Python<'_>,
+    path: String,
+    verify_hash: bool,
+    expected_pubkey_hex: Option<String>,
+) -> PyResult<(String, String, String, u64, Option<String>)> {
+    py.allow_threads(|| inspect_checkpoint_any(path, verify_hash, expected_pubkey_hex.as_deref()))
+        .map_err(to_py_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (path, expected_pubkey_hex=None))]
+fn load_verified_checkpoint_v3<'py>(
+    py: Python<'py>,
+    path: String,
+    expected_pubkey_hex: Option<String>,
+) -> PyResult<(String, Bound<'py, PyBytes>, String, Option<String>)> {
+    let (hdr, data, digest, signer) = py
+        .allow_threads(|| load_checkpoint_v3(path, expected_pubkey_hex.as_deref()))
+        .map_err(to_py_err)?;
+    Ok((hdr, PyBytes::new(py, &data), digest, signer))
+}
+
+#[pyfunction]
+fn quantize_ggml_bytes<'py>(
+    py: Python<'py>,
+    f32_bytes: &[u8],
+    qtype: &str,
+) -> PyResult<(Bound<'py, PyBytes>, u32)> {
+    let data = decode_f32_le(f32_bytes, "f32_bytes")?;
+    let qt = qtype.to_string();
+    let (encoded, type_id) = py
+        .allow_threads(|| quantize_ggml_f32(&data, &qt))
+        .map_err(to_py_err)?;
+    Ok((PyBytes::new(py, &encoded), type_id))
+}
+
+#[pyfunction]
+#[pyo3(signature = (circuit, inputs_bytes, batch_size, weights_bytes, use_f32=true))]
+fn run_gpu_buffer_forward<'py>(
+    py: Python<'py>,
+    circuit: &PyCircuitSpec,
+    inputs_bytes: &[u8],
+    batch_size: usize,
+    weights_bytes: &[u8],
+    use_f32: bool,
+) -> PyResult<(Bound<'py, PyBytes>, PyExecutionMetadata)> {
+    let inputs = decode_f64_le(inputs_bytes, "inputs_bytes")?;
+    let weights = decode_f64_le(weights_bytes, "weights_bytes")?;
+    let c = circuit.inner.clone();
+    let (out, meta) = py
+        .allow_threads(|| execute_contiguous_sv_forward(&c, &inputs, batch_size, &weights, use_f32))
+        .map_err(to_py_err)?;
+    Ok((PyBytes::new(py, &encode_f64_le(&out)), PyExecutionMetadata { inner: meta }))
+}
+
+#[pyfunction]
+#[pyo3(signature = (circuit, inputs_bytes, batch_size, weights_bytes, grad_out_bytes, compute_input_grad=true))]
+fn run_gpu_buffer_vjp<'py>(
+    py: Python<'py>,
+    circuit: &PyCircuitSpec,
+    inputs_bytes: &[u8],
+    batch_size: usize,
+    weights_bytes: &[u8],
+    grad_out_bytes: &[u8],
+    compute_input_grad: bool,
+) -> PyResult<PyVjpBytesResult<'py>> {
+    let inputs = decode_f64_le(inputs_bytes, "inputs_bytes")?;
+    let weights = decode_f64_le(weights_bytes, "weights_bytes")?;
+    let go = decode_f64_le(grad_out_bytes, "grad_out_bytes")?;
+    let c = circuit.inner.clone();
+    let (gw, gx, meta) = py
+        .allow_threads(|| execute_contiguous_sv_vjp(&c, &inputs, batch_size, &weights, &go, compute_input_grad))
+        .map_err(to_py_err)?;
+    Ok((
+        PyBytes::new(py, &encode_f64_le(&gw)),
+        gx.map(|v| PyBytes::new(py, &encode_f64_le(&v))),
+        PyExecutionMetadata { inner: meta },
+    ))
 }
 
 #[pyfunction]
@@ -1075,15 +1283,19 @@ fn rust_core_info<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("max_density_matrix_qubits", MAX_DENSITY_MATRIX_QUBITS)?;
     d.set_item("max_mps_qubits", MAX_MPS_QUBITS)?;
     d.set_item("max_clifford_qubits", MAX_CLIFFORD_QUBITS)?;
+    d.set_item("max_gpu_qubits", MAX_GPU_QUBITS)?;
+    d.set_item("gpu_engine", gpu_engine_info())?;
+    d.set_item("crate_count", 13usize)?;
     Ok(d)
 }
 
-#[pymodule]
+#[pymodule(gil_used = false)]
 fn _burgq_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyNoiseConfig>()?;
     m.add_class::<PyExecutionMetadata>()?;
     m.add_class::<PyCircuitSpec>()?;
     m.add_class::<PyHybridGraph>()?;
+    m.add_class::<PyHnswIndex>()?;
     m.add_function(wrap_pyfunction!(run_batch_forward, m)?)?;
     m.add_function(wrap_pyfunction!(run_batch_forward_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(run_batch_vjp, m)?)?;
@@ -1091,6 +1303,10 @@ fn _burgq_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_mps_forward, m)?)?;
     m.add_function(wrap_pyfunction!(run_mps_vjp, m)?)?;
     m.add_function(wrap_pyfunction!(run_clifford_forward, m)?)?;
+    m.add_function(wrap_pyfunction!(clifford_measure_circuit, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sample_qec_syndromes, m)?)?;
+    m.add_function(wrap_pyfunction!(run_gpu_buffer_forward, m)?)?;
+    m.add_function(wrap_pyfunction!(run_gpu_buffer_vjp, m)?)?;
     m.add_function(wrap_pyfunction!(topk_cosine_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(run_jacobian, m)?)?;
     m.add_function(wrap_pyfunction!(run_fubini_study_metric, m)?)?;
@@ -1105,6 +1321,11 @@ fn _burgq_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(save_verified_checkpoint_v2, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_verified_checkpoint_v2, m)?)?;
     m.add_function(wrap_pyfunction!(load_verified_checkpoint_v2, m)?)?;
+    m.add_function(wrap_pyfunction!(py_generate_ed25519_keypair, m)?)?;
+    m.add_function(wrap_pyfunction!(save_verified_checkpoint_v3, m)?)?;
+    m.add_function(wrap_pyfunction!(inspect_verified_checkpoint_v3, m)?)?;
+    m.add_function(wrap_pyfunction!(load_verified_checkpoint_v3, m)?)?;
+    m.add_function(wrap_pyfunction!(quantize_ggml_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(rust_core_info, m)?)?;
     Ok(())
 }

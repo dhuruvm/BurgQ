@@ -87,6 +87,9 @@ class AzureQuantumBackend(QuantumBackend):
         resource_id: str | None = None,
         location: str | None = None,
         default_shots: int = 1024,
+        ledger: Any | None = None,
+        cost_budget: Any | None = None,
+        fallback_backend: QuantumBackend | None = None,
     ) -> None:
         spec = AZURE_TARGET_SPECS.get(
             target,
@@ -96,6 +99,9 @@ class AzureQuantumBackend(QuantumBackend):
         self.resource_id = resource_id or os.environ.get("AZURE_QUANTUM_RESOURCE_ID")
         self.location = location or os.environ.get("AZURE_QUANTUM_LOCATION")
         self.default_shots = default_shots
+        self.ledger = ledger
+        self.cost_budget = cost_budget
+        self.fallback_backend = fallback_backend
         self._qsharp = QSharpBackend()
         self._name = f"azure_quantum:{target}"
         self._caps = BackendCapabilities(
@@ -193,9 +199,26 @@ class AzureQuantumBackend(QuantumBackend):
     ) -> ExecutionResult:
         auth = self.check_credentials()
         if not auth.authenticated:
+            if self.fallback_backend is not None:
+                fb_res = self.fallback_backend.execute_batch_forward(
+                    circuit, batch_inputs, weights, shots=shots, seed=seed
+                )
+                fb_res.is_hardware = False
+                fb_res.calibration_metadata = {
+                    **dict(fb_res.calibration_metadata or {}),
+                    "fallback_from": self._name,
+                    "fallback_reason": auth.reason,
+                }
+                return fb_res
             raise HardwareAuthenticationError(
                 f"Live Azure Quantum submission blocked: {auth.reason} "
                 "Use prepare_qir_job_payload() for offline QIR validation or choose a local simulator."
+            )
+        eff_shots_check = int(shots if shots is not None else self.default_shots)
+        if self.cost_budget is not None:
+            self.cost_budget.check_and_consume(
+                shots=eff_shots_check * max(1, len(batch_inputs)) * max(1, len(circuit.qwc_groups())),
+                jobs=max(1, len(batch_inputs)) * max(1, len(circuit.qwc_groups())),
             )
         try:
             from azure.quantum import Workspace
@@ -229,13 +252,32 @@ class AzureQuantumBackend(QuantumBackend):
                     if not term["ops"]:
                         exps[oi] += float(term["coeff"])
             for prog in payload["qwc_programs"]:
-                job = target.submit(
-                    input_data=prog["qir_llvm_ir"],
-                    name=f"burgq-{circuit.name}",
-                    shots=eff_shots,
+                from burgq.backends.ledger import retry_with_backoff
+
+                job = retry_with_backoff(
+                    lambda _p=prog: target.submit(
+                        input_data=_p["qir_llvm_ir"],
+                        name=f"burgq-{circuit.name}",
+                        shots=eff_shots,
+                    )
                 )
                 last_job_id = str(job.id)
-                result = job.get_results()
+                if self.ledger is not None:
+                    self.ledger.record_submitted(
+                        job_id=last_job_id,
+                        provider="azure_quantum",
+                        target=self.target,
+                        circuit_name=circuit.name,
+                        shots=eff_shots,
+                    )
+                try:
+                    result = job.get_results()
+                except Exception as exc:
+                    if self.ledger is not None:
+                        self.ledger.record_failed(last_job_id, str(exc))
+                    raise
+                if self.ledger is not None:
+                    self.ledger.record_completed(last_job_id, {"target": self.target})
                 hist = result.get("histogram") if isinstance(result, dict) else result
                 bit_rows: list[list[int]] = []
                 if isinstance(hist, dict):

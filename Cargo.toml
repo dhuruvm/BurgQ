@@ -11,16 +11,17 @@ members = [
     "rust/serialization",
     "rust/mps",
     "rust/clifford",
+    "rust/gpu",
     "rust/runtime",
     "rust/bindings",
 ]
 
 [workspace.package]
-version = "2.0.0"
+version = "3.0.0"
 edition = "2021"
 license = "MIT"
 authors = ["Dhuruv M"]
-description = "BURG Q — Hybrid Quantum-Classical AI Training Framework (Python, Rust, Q#)"
+description = "BURG Q — Industrial Hybrid Quantum-Classical AI, VLM, Agentic & FTQC/QEC Framework (Python, Rust, Q#)"
 repository = "https://github.com/dhuruvm/BurgQ"
 homepage = "https://github.com/dhuruvm/BurgQ"
 
@@ -34,6 +35,8 @@ hex = "0.4"
 thiserror = "2.0"
 rand = "0.8"
 rand_chacha = "0.3"
+memmap2 = "0.9"
+ed25519-dalek = { version = "2.1", default-features = false, features = ["std", "rand_core"] }
 pyo3 = { version = "0.24", features = ["abi3-py311"] }
 burgq-core = { path = "rust/core" }
 burgq-memory = { path = "rust/memory" }
@@ -45,4 +48,5 @@ burgq-scheduler = { path = "rust/scheduler" }
 burgq-serialization = { path = "rust/serialization" }
 burgq-mps = { path = "rust/mps" }
 burgq-clifford = { path = "rust/clifford" }
+burgq-gpu = { path = "rust/gpu" }
 burgq-runtime = { path = "rust/runtime" }

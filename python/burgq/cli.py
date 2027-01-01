@@ -68,7 +68,20 @@ def _rust_info_safe() -> dict[str, Any]:
 
         return dict(_burgq_core.rust_core_info())
     except Exception:
-        return {"crate_version": "0.2.0", "rayon_threads": "?", "max_simulator_qubits": 24}
+        try:
+            from importlib.metadata import version as _pkg_version
+
+            ver = _pkg_version("burgq")
+        except Exception:
+            ver = "3.0.0"
+        return {
+            "crate_version": ver,
+            "crate_count": 13,
+            "rayon_threads": "?",
+            "max_simulator_qubits": 24,
+            "max_mps_qubits": 256,
+            "max_clifford_qubits": 4096,
+        }
 
 
 def _memory_budget_safe() -> float:
@@ -133,7 +146,7 @@ def _render_info_card(session: StudioSession, data: dict[str, Any]) -> str:
     lines = [
         f"{ic.quantum} {fg_bold(th.primary_rgb, 'Framework', c)}:   BURG Q v{data['version']}",
         f"{ic.spark} {fg_bold(th.primary_rgb, 'Python', c)}:      {prov['python_version']} ({prov['platform']})",
-        f"{ic.circuit} {fg_bold(th.primary_rgb, 'Rust Core', c)}:   v{ri.get('crate_version')} | {ri.get('rayon_threads')} Rayon threads | max {ri.get('max_simulator_qubits')}q",
+        f"{ic.circuit} {fg_bold(th.primary_rgb, 'Rust Core', c)}:   v{ri.get('crate_version')} | {ri.get('crate_count', 13)} crates | {ri.get('rayon_threads')} Rayon threads | SV {ri.get('max_simulator_qubits')}q / MPS {ri.get('max_mps_qubits', 256)}q / Cliff {ri.get('max_clifford_qubits', 4096)}q",
         f"{ic.backend} {fg_bold(th.primary_rgb, 'Backends', c)}:    {', '.join(data['backends'])}",
         "",
         fg_bold(th.secondary_rgb, "Installed Packages:", c),
@@ -200,7 +213,7 @@ def _render_doctor_card(session: StudioSession, all_ok: bool, checks: dict[str, 
             status = fg_bold(th.success_rgb, f"{ic.ok} PASS", c)
             if name == "rust_core":
                 d = detail["details"]
-                summary = f"v{d['crate_version']} | {d['rayon_threads']} threads | max {d['max_simulator_qubits']}q"  # type: ignore[index]
+                summary = f"v{d['crate_version']} | {d.get('crate_count', 13)} crates | {d['rayon_threads']} threads | SV {d['max_simulator_qubits']}q"  # type: ignore[index]
             elif name == "qir_compiler":
                 summary = f"Base Profile LLVM IR ({detail['ir_bytes']} bytes)"
             else:
@@ -805,7 +818,7 @@ def train(
     checkpoint_dir: str | None,
     json_out: bool,
 ) -> None:
-    """Train a hybrid classifier or execute a declarative YAML v2.0 recipe."""
+    """Train a hybrid classifier or execute a declarative YAML v3.0 recipe."""
     if recipe is not None:
         from burgq.recipes import run_recipe
 
@@ -998,7 +1011,7 @@ def export_cmd(fmt: str, output_path: str, qubits: int, layers: int) -> None:
 @click.option("--suite", default="quantum_diagnostics", show_default=True)
 @click.option("--qubits", default=4, type=int, show_default=True)
 def eval_cmd(suite: str, qubits: int) -> None:
-    """Run quick BURG Q v2.0 evaluation diagnostics (quantum_diagnostics, perplexity)."""
+    """Run quick BURG Q v3.0 evaluation diagnostics (quantum_diagnostics, perplexity)."""
     from burgq import HybridModel, layers
     from burgq.eval import evaluate_quantum_diagnostics
 

@@ -109,6 +109,7 @@ class CalibratedHardwareTwinBackend(QuantumBackend):
         self.default_shots = default_shots
         self.mitigator = mitigator
         self.router = router.lower()
+        self._route_cache: dict[tuple[Any, ...], _burgq_core.CircuitSpec] = {}
         self._noisy = NoisySimulatorBackend(
             depolarizing_1q=depolarizing_1q,
             depolarizing_2q=depolarizing_2q,
@@ -155,15 +156,22 @@ class CalibratedHardwareTwinBackend(QuantumBackend):
 
         use_rust = self.router == "rust_sabre" and hasattr(circuit, "route_sabre")
         if use_rust:
-            # Fast single-time native Rust SABRE routing on the symbolic CircuitSpec
-            routed_spec, _layout = circuit.route_sabre(
-                n_phys,
-                [(int(u), int(v)) for u, v in self.coupling_map],
-            )
-            if self.mitigator is not None:
-                exps, total_circs, total_shots = self.mitigator.execute_forward(
-                    self._noisy, routed_spec, batch_inputs, weights, shots=eff_shots, seed=seed
+            rkey = (circuit.name, circuit.num_qubits, circuit.num_gates, n_phys, tuple(self.coupling_map))
+            if rkey not in self._route_cache:
+                routed_spec, _layout = circuit.route_sabre(
+                    n_phys,
+                    [(int(u), int(v)) for u, v in self.coupling_map],
                 )
+                self._route_cache[rkey] = routed_spec
+            routed_spec = self._route_cache[rkey]
+            if self.mitigator is not None:
+                from burgq.mitigation import MitigatedBackendWrapper
+
+                mw = MitigatedBackendWrapper(self._noisy, self.mitigator)
+                res_m = mw.execute_batch_forward(routed_spec, batch_inputs, weights, shots=eff_shots, seed=seed)
+                exps = res_m.expectations
+                total_circs = res_m.forward_circuits
+                total_shots = res_m.total_shots
             else:
                 res = self._noisy.execute_batch_forward(
                     routed_spec, batch_inputs, weights, shots=eff_shots, seed=seed
@@ -269,16 +277,19 @@ class CalibratedHardwareTwinBackend(QuantumBackend):
         perturbation: float = 0.05,
         spsa_samples: int = 4,
     ) -> Any:
-        if self.mitigator is not None:
-            from burgq.mitigation import MitigatedBackendWrapper
-
-            # Route VJP through MitigatedBackendWrapper on the routed spec so gradients match mitigated forward!
-            if self.router == "rust_sabre" and hasattr(circuit, "route_sabre"):
-                n_phys = max(self.num_qubits, circuit.num_qubits)
+        if self.router == "rust_sabre" and hasattr(circuit, "route_sabre"):
+            n_phys = max(self.num_qubits, circuit.num_qubits)
+            rkey = (circuit.name, circuit.num_qubits, circuit.num_gates, n_phys, tuple(self.coupling_map))
+            if rkey not in self._route_cache:
                 routed_spec, _ = circuit.route_sabre(
                     n_phys,
                     [(int(u), int(v)) for u, v in self.coupling_map],
                 )
+                self._route_cache[rkey] = routed_spec
+            routed_spec = self._route_cache[rkey]
+            if self.mitigator is not None:
+                from burgq.mitigation import MitigatedBackendWrapper
+
                 wrapper = MitigatedBackendWrapper(self._noisy, self.mitigator)
                 return wrapper.execute_batch_vjp(
                     routed_spec,
@@ -293,6 +304,19 @@ class CalibratedHardwareTwinBackend(QuantumBackend):
                     perturbation=perturbation,
                     spsa_samples=spsa_samples,
                 )
+            return self._noisy.execute_batch_vjp(
+                routed_spec,
+                batch_inputs,
+                weights,
+                grad_outputs,
+                method=method,
+                compute_input_grad=compute_input_grad,
+                shots=shots if shots is not None else self.default_shots,
+                seed=seed,
+                epsilon=epsilon,
+                perturbation=perturbation,
+                spsa_samples=spsa_samples,
+            )
         return super().execute_batch_vjp(
             circuit,
             batch_inputs,

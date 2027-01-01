@@ -327,11 +327,14 @@ def _bench_memory_and_long_context(quick: bool) -> dict[str, Any]:
     # Throughput check at T=128, 256, 512 (no O(T^2) memory blowup)
     scaling_rows = []
     lc_model.eval()
+    lc_dev = next(lc_model.parameters()).device
     for seq_len in (128, 256, 512):
-        dummy = torch.randint(0, 16, (2, seq_len))
+        dummy = torch.randint(0, 16, (2, seq_len), device=lc_dev)
         t0 = time.perf_counter()
         with torch.no_grad():
             _ = lc_model(dummy)
+        if lc_dev.type == "cuda":
+            torch.cuda.synchronize(lc_dev)
         scaling_rows.append({"seq_len": seq_len, "forward_ms": (time.perf_counter() - t0) * 1000.0})
 
     return {

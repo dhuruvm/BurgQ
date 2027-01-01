@@ -2,6 +2,32 @@
 
 All notable changes to **BURG Q** are documented in this file. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [3.0.0] — 2027-01-01
+
+### Added
+- **13th Rust Crate (`burgq-gpu`) & Zero-GIL PyO3 Bindings:**
+  - Added `rust/gpu` (`burgq-gpu`) providing cache-tiled `f32`/`f64` contiguous statevector forward/VJP (`MAX_GPU_QUBITS = 28`), verified to `<= 1e-10` parity against CPU `burgq-runtime`.
+  - Upgraded `burgq-py` to `#[pymodule(gil_used = false)]` and pinned `rust-toolchain.toml` (`1.85.0`) + `deny.toml` (`cargo-deny`).
+  - Fixed root cause of CI failures across all 8 matrix jobs (`cargo clippy --workspace --exclude burgq-py --all-targets -- -D warnings` clean with `0` warnings; `cargo test --workspace --exclude burgq-py --release` passes `30/30`).
+- **Quantum Error Correction (FTQC / `burgq.qec`) & Scaling:**
+  - Raised ceilings to **`MAX_MPS_QUBITS = 256`** and **`MAX_CLIFFORD_QUBITS = 4096`**.
+  - Added strict **mixed-canonical orthogonality center** MPS engine (thin MGS QR/LQ shifts + true global Schmidt truncation & `fidelity_lower_bound`) and all 4 `GradientMethod` arms.
+  - Added projective `measure_z`/`reset_z`/`rowsum` and parallel Rayon Pauli-frame **`sample_qec_syndromes`** (`rotated_surface` & `bivariate_bicycle_qldpc` `[[72, 12, 6]]` / `[[144, 12, 12]]`) wired to `burgq.qec.NeuralSyndromeDecoder` and `train_qec_decoder`.
+- **Compiler, Error Mitigation & Exact Gate Cutting:**
+  - Added bidirectional **`parse_openqasm3`** (`CircuitSpec.from_openqasm3`), signed/scientific-notation `parse_observable`, Li-Ding-Xie two-pass lookahead **SABRE**, ZYZ `>= 3` fusion, and **`fold_circuit_fractional`**.
+  - Added `burgq.cutting` (exact quasi-probability `CNOT`/`CZ` gate cutting, `<= 1e-12` parity) and expanded `burgq.mitigation` (`QuantumMitigator` protocol, direct `ZeroNoiseExtrapolator` fractional folding, `PauliTwirlingMitigator`, `ProbabilisticErrorCancellation`, `CliffordDataRegression`, `CompositeMitigator`).
+- **Cryptographic `BQCKPT03` & Streaming GGUF v3 K-Quants:**
+  - Upgraded `burgq-serialization` & `burgq.training.checkpoints` to **`BQCKPT03`** (`BQCKPT02` read compat) with `checked_add`, PID+counter temp file, `sync_all()`, 5-attempt Windows rename retry, `memmap2`, and **Ed25519** signing/verification (`generate_ed25519_keypair`, `save_checkpoint_v3`, `load_checkpoint_v3`).
+  - Added pure-Rust GGML super-block encoders (`F32`, `F16`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`) and rewrote `burgq.export` into a **two-pass streaming disk writer** with `os.fsync()`, `export_mmproj_gguf`, and bounds-checked `mmap` `load_safetensors`.
+- **Hybrid `GatedDeltaNet-2`, `AMPOrchestrator`, Upcycling, VLM, Agents & RLVR:**
+  - Added `burgq.amp.AMPOrchestrator` permanently eliminating `ValueError: Attempting to unscale FP16 gradients.` on Colab Tesla T4 (`sm_75`).
+  - Added `burgq.llm.gdn2.GatedDeltaNet2Block`, `hybrid_3_1` causal LM with `qk_norm` & `doc_ids` packed masks, device-aware activation-space chunked `DoRA`/`RSLoRA`, `disable_adapters()`, `burgq.llm.triton_kernels`, `burgq.upcycle` (`HyperClone` width & `LlamaPro` depth), `burgq.vlm` (`fwht_1d`, `MirageVisionTower`, `PixelUnshuffleProjector`, `BurgQOmniVLM`), `burgq.agents` (`MCPToolServer`/`MCPClient`, `SKILL.md` `SkillRegistry`, `ObscuraBrowserEnv`), and `burgq.verifiers`.
+  - Upgraded `burgq.posttrain` with zero-VRAM adapter-bypassed reference passes, **`GSPOTrainer`**, DAPO asymmetric clipping, zero-std reward guards, `k3` KL, and multimodal `pixel_values`.
+  - Hardened `burgq.serve` (`4 MiB` `HTTP 413`, Bearer `HTTP 401`, rate limit `HTTP 429`, GPU mutex, SSE `stream: true`, `/healthz`, `/metrics`, `vllm.general_plugins` entry point) and added OTel `gen_ai.*` / `burgq.quantum.*` spans in `burgq.observability`.
+  - Enforced real JSONL/HF dataset streaming in `burgq.recipes` (no silent dummy strings).
+- **2027–2032 Researcher Vision & PyPI Release Pipeline:**
+  - Authored `docs/BURG_Q_2027_2032_Quantum_AI_Vision.md` and upgraded `.github/workflows/{ci.yml,release.yml}` to non-colliding `manylinux_2_28` `x86_64`/`aarch64` + Windows + macOS `arm64`/`x86_64` wheels, `sdist`, `twine check --strict`, `SHA256SUMS.txt`, SLSA provenance attestation, GitHub Release, and PyPI OIDC Trusted Publishing.
+
 ## [2.0.0] — 2026-12-30
 
 ### Added

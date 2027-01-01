@@ -8,9 +8,9 @@ pub const MAX_SIMULATOR_QUBITS: usize = 26;
 /// Maximum qubit count supported by exact density-matrix noisy simulation.
 pub const MAX_DENSITY_MATRIX_QUBITS: usize = 12;
 /// Maximum qubit count supported by the Matrix Product State (MPS) simulator.
-pub const MAX_MPS_QUBITS: usize = 128;
+pub const MAX_MPS_QUBITS: usize = 256;
 /// Maximum qubit count supported by the bit-packed stabilizer Clifford simulator.
-pub const MAX_CLIFFORD_QUBITS: usize = 2048;
+pub const MAX_CLIFFORD_QUBITS: usize = 4096;
 
 /// Unified error type for BURG Q Rust core subsystems.
 #[derive(Debug, Error, Clone, PartialEq)]

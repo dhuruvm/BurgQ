@@ -1128,13 +1128,14 @@ impl ParameterBuffer {
     }
 
     pub fn from_le_bytes(bytes: &[u8]) -> Result<Self, BurgQCoreError> {
-        if !bytes.len().is_multiple_of(8) {
+        if bytes.len() % 8 != 0 {
             return Err(BurgQCoreError::SerializationError(
                 "f64 buffer byte length is not a multiple of 8".into(),
             ));
         }
         let mut data = Vec::with_capacity(bytes.len() / 8);
-        for &arr in bytes.as_chunks::<8>().0 {
+        for chunk in bytes.chunks_exact(8) {
+            let arr: [u8; 8] = chunk.try_into().unwrap();
             data.push(f64::from_le_bytes(arr));
         }
         Self::new(data)
