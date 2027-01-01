@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-14]
+        os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.11", "3.12", "3.13"]
     steps:
       - name: Check out repository
@@ -51,7 +51,10 @@ jobs:
           pip install "maturin>=1.7,<2.0" pytest numpy scipy scikit-learn pyyaml click pydantic qdk qsharp qiskit qiskit-ibm-runtime qiskit-qasm3-import
 
       - name: Build and install native Rust extension (_burgq_core)
-        run: maturin develop --release
+        shell: bash
+        run: |
+          python -m maturin build --release --out dist --interpreter python
+          python -m pip install --force-reinstall --no-deps dist/*.whl
 
       - name: Run full pytest suite
         run: pytest tests/ -v
@@ -73,7 +76,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-14]
+        os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.11"]
     steps:
       - name: Check out repository
@@ -91,7 +94,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           command: build
-          args: --release --out dist --interpreter python${{ matrix.python-version }}
+          args: --release --out dist
           manylinux: "2_28"
 
       - name: Upload wheel artifact

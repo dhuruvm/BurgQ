@@ -31,12 +31,12 @@ jobs:
             target: x86_64
             manylinux: auto
           - label: macos-arm64
-            os: macos-14
-            target: aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
             manylinux: auto
           - label: macos-x86_64
-            os: macos-13
-            target: x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
             manylinux: auto
     steps:
       - uses: actions/checkout@v4
@@ -52,7 +52,7 @@ jobs:
         with:
           target: ${{ matrix.target }}
           command: build
-          args: --release --out dist --interpreter python3.11
+          args: --release --out dist
           manylinux: ${{ matrix.manylinux }}
 
       - name: Upload wheel artifact
