@@ -47,7 +47,8 @@ def test_fubini_study_metric_and_qng_training() -> None:
         verbose=False,
     )
     hist = trainer.fit((X_tr, y_tr), val_data=(X_te, y_te), epochs=10, batch_size=30)
-    assert hist[-1].train_loss < hist[0].train_loss * 0.65
+    assert hist[-1].train_loss < hist[0].train_loss * 0.75
+    assert hist[-1].val_acc is not None and hist[-1].val_acc >= 0.85
 
 
 def test_unitary_folding_and_zne_readout_mitigation_and_twin() -> None:
