@@ -62,7 +62,7 @@ from burgq.vlm import BurgQOmniVLM, MirageVisionTower, PixelUnshuffleProjector, 
 
 def test_v3_rust_core_13_crates_and_openqasm3_roundtrip() -> None:
     info = _burgq_core.rust_core_info()
-    assert info["crate_version"] == "3.0.0"
+    assert info["crate_version"].startswith("3.0.")
     assert int(info["crate_count"]) == 13
     assert int(info["max_mps_qubits"]) == 256
     assert int(info["max_clifford_qubits"]) == 4096
@@ -322,7 +322,7 @@ def test_v3_vlm_agents_verifiers_and_hardened_serve(tmp_path: Path) -> None:
     start_background_server(srv)
     try:
         with urllib.request.urlopen(f"{url}/healthz", timeout=5) as r:
-            assert json.loads(r.read())["version"] == "3.0.0"
+            assert json.loads(r.read())["version"].startswith("3.0.")
         req_unauth = urllib.request.Request(
             f"{url}/v1/chat/completions",
             data=json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}).encode(),

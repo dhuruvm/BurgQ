@@ -120,7 +120,9 @@ def create_openai_server(
 
         def do_GET(self) -> None:  # noqa: N802
             if self.path in ("/health", "/healthz"):
-                self._send_json(200, {"status": "ok", "model": model_id, "version": "3.0.0"})
+                import burgq as _bq
+
+                self._send_json(200, {"status": "ok", "model": model_id, "version": _bq.__version__})
             elif self.path == "/metrics":
                 body = (reg.render_prometheus() or render_prometheus_metrics()).encode("utf-8")
                 self.send_response(200)
