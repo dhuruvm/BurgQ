@@ -360,6 +360,7 @@ impl StabilizerTableau {
 
 /// Apply all gates of a Clifford `CircuitSpec` to a fresh tableau.
 pub fn run_clifford_tableau(circuit: &CircuitSpec) -> Result<StabilizerTableau, BurgQCoreError> {
+    circuit.validate()?;
     if circuit.num_qubits == 0 || circuit.num_qubits > MAX_CLIFFORD_QUBITS {
         return Err(BurgQCoreError::IncompatibleConfiguration(format!(
             "Clifford simulator supports 1..={MAX_CLIFFORD_QUBITS} qubits, got {}",
@@ -450,9 +451,9 @@ struct CssParityCode {
 }
 
 fn build_rotated_surface_code(d: usize) -> Result<CssParityCode, BurgQCoreError> {
-    if d < 3 || d % 2 == 0 {
+    if d < 3 || d % 2 == 0 || d > 255 {
         return Err(BurgQCoreError::IncompatibleConfiguration(format!(
-            "Rotated surface code distance must be an odd integer >= 3, got {d}"
+            "Rotated surface code distance must be an odd integer in 3..=255, got {d}"
         )));
     }
     let num_data = d * d;
@@ -491,7 +492,115 @@ fn build_rotated_surface_code(d: usize) -> Result<CssParityCode, BurgQCoreError>
     })
 }
 
+fn gf2_bit(v: &[u64], col: usize) -> u64 {
+    (v[col >> 6] >> (col & 63)) & 1
+}
+
+fn gf2_set_bit(v: &mut [u64], col: usize) {
+    v[col >> 6] |= 1u64 << (col & 63);
+}
+
+fn gf2_xor_in_place(dst: &mut [u64], src: &[u64]) {
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d ^= s;
+    }
+}
+
+fn gf2_first_bit(v: &[u64]) -> Option<usize> {
+    for (wi, &w) in v.iter().enumerate() {
+        if w != 0 {
+            return Some(wi * 64 + (w.trailing_zeros() as usize));
+        }
+    }
+    None
+}
+
+fn gf2_dot(a: &[u64], b: &[u64]) -> u8 {
+    let mut par = 0u32;
+    for (&wa, &wb) in a.iter().zip(b.iter()) {
+        par ^= (wa & wb).count_ones() & 1;
+    }
+    (par & 1) as u8
+}
+
+fn gf2_rref(rows: &[Vec<u64>]) -> Vec<(usize, Vec<u64>)> {
+    let mut basis: Vec<(usize, Vec<u64>)> = Vec::new();
+    for r in rows {
+        let mut v = r.clone();
+        for &(p, ref b) in &basis {
+            if gf2_bit(&v, p) == 1 {
+                gf2_xor_in_place(&mut v, b);
+            }
+        }
+        if let Some(p) = gf2_first_bit(&v) {
+            for &mut (_, ref mut b) in &mut basis {
+                if gf2_bit(b, p) == 1 {
+                    gf2_xor_in_place(b, &v);
+                }
+            }
+            basis.push((p, v));
+        }
+    }
+    basis.sort_by_key(|(p, _)| *p);
+    basis
+}
+
+fn gf2_nullspace(rows: &[Vec<u64>], n_cols: usize) -> Vec<Vec<u64>> {
+    let words = n_cols.div_ceil(64);
+    let basis = gf2_rref(rows);
+    let mut is_pivot = vec![false; n_cols];
+    for &(p, _) in &basis {
+        if p < n_cols {
+            is_pivot[p] = true;
+        }
+    }
+    let mut ns = Vec::new();
+    for f in 0..n_cols {
+        if is_pivot[f] {
+            continue;
+        }
+        let mut v = vec![0u64; words];
+        gf2_set_bit(&mut v, f);
+        for &(p, ref b) in &basis {
+            if gf2_bit(b, f) == 1 {
+                gf2_set_bit(&mut v, p);
+            }
+        }
+        ns.push(v);
+    }
+    ns
+}
+
+fn gf2_quotient_basis(ker: &[Vec<u64>], sub: &[Vec<u64>]) -> Vec<Vec<u64>> {
+    let mut basis = gf2_rref(sub);
+    let mut reps = Vec::new();
+    for orig in ker {
+        let mut v = orig.clone();
+        for &(p, ref b) in &basis {
+            if gf2_bit(&v, p) == 1 {
+                gf2_xor_in_place(&mut v, b);
+            }
+        }
+        if let Some(p) = gf2_first_bit(&v) {
+            reps.push(orig.clone());
+            basis.push((p, v));
+        }
+    }
+    reps
+}
+
+fn bits_to_indices(v: &[u64], n_cols: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    for c in 0..n_cols {
+        if gf2_bit(v, c) == 1 {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Build IBM-style Bivariate Bicycle qLDPC code (`[[72, 12, 6]]` with `l=6, m=6` or `[[144, 12, 12]]` with `l=12, m=6`).
+/// Computes exact GF(2) CSS logical bases satisfying `H_X L_Z^T = 0`, `H_Z L_X^T = 0`, and `L_X L_Z^T = I_k (mod 2)`.
 fn build_bivariate_bicycle_qldpc(n_code: usize) -> Result<CssParityCode, BurgQCoreError> {
     type BbSpec = (usize, usize, [(usize, usize); 3], [(usize, usize); 3]);
     let (l, m, a_terms, b_terms): BbSpec = match n_code {
@@ -505,38 +614,83 @@ fn build_bivariate_bicycle_qldpc(n_code: usize) -> Result<CssParityCode, BurgQCo
     };
     let half = l * m;
     let num_data = 2 * half;
+    let words = num_data.div_ceil(64);
     let lin = |i: usize, j: usize| (i % l) * m + (j % m);
     let mut hx_checks = Vec::with_capacity(half);
     let mut hz_checks = Vec::with_capacity(half);
+    let mut hx_bits = Vec::with_capacity(half);
+    let mut hz_bits = Vec::with_capacity(half);
     for i in 0..l {
         for j in 0..m {
-            // Row of H_X = [A | B]
             let mut rx = Vec::with_capacity(6);
+            let mut bx_row = vec![0u64; words];
             for &(ax, ay) in &a_terms {
-                rx.push(lin(i + ax, j + ay));
+                let q = lin(i + ax, j + ay);
+                rx.push(q);
+                gf2_set_bit(&mut bx_row, q);
             }
             for &(bx, by) in &b_terms {
-                rx.push(half + lin(i + bx, j + by));
+                let q = half + lin(i + bx, j + by);
+                rx.push(q);
+                gf2_set_bit(&mut bx_row, q);
             }
             hx_checks.push(rx);
-            // Row of H_Z = [B^T | A^T]
+            hx_bits.push(bx_row);
+
             let mut rz = Vec::with_capacity(6);
+            let mut bz_row = vec![0u64; words];
             for &(bx, by) in &b_terms {
-                rz.push(lin(i + l - bx, j + m - by));
+                let q = lin(i + l - bx, j + m - by);
+                rz.push(q);
+                gf2_set_bit(&mut bz_row, q);
             }
             for &(ax, ay) in &a_terms {
-                rz.push(half + lin(i + l - ax, j + m - ay));
+                let q = half + lin(i + l - ax, j + m - ay);
+                rz.push(q);
+                gf2_set_bit(&mut bz_row, q);
             }
             hz_checks.push(rz);
+            hz_bits.push(bz_row);
         }
     }
-    // Representative logical observables spanning cyclic rows (even-weight parity checks)
-    let mut logical_z_ops = Vec::new();
-    let mut logical_x_ops = Vec::new();
-    for k in 0..6 {
-        logical_z_ops.push((0..l).map(|i| lin(i, k % m)).collect());
-        logical_x_ops.push((0..m).map(|j| half + lin(k % l, j)).collect());
+
+    // Exact CSS logical bases: L_Z in ker(H_X) / row(H_Z), L_X in ker(H_Z) / row(H_X)
+    let ker_hx = gf2_nullspace(&hx_bits, num_data);
+    let ker_hz = gf2_nullspace(&hz_bits, num_data);
+    let mut lz_bits = gf2_quotient_basis(&ker_hx, &hz_bits);
+    let mut lx_bits = gf2_quotient_basis(&ker_hz, &hx_bits);
+    let k = lz_bits.len().min(lx_bits.len());
+    lz_bits.truncate(k);
+    lx_bits.truncate(k);
+
+    // Symplectic Gram-Schmidt pairing so L_X * L_Z^T == I_k (mod 2)
+    for i in 0..k {
+        if let Some(piv) = (i..k).find(|&j| gf2_dot(&lx_bits[i], &lz_bits[j]) == 1) {
+            lz_bits.swap(i, piv);
+            let lx_i = lx_bits[i].clone();
+            let lz_i = lz_bits[i].clone();
+            for t in 0..k {
+                if t != i {
+                    if gf2_dot(&lx_bits[t], &lz_i) == 1 {
+                        gf2_xor_in_place(&mut lx_bits[t], &lx_i);
+                    }
+                    if gf2_dot(&lx_i, &lz_bits[t]) == 1 {
+                        gf2_xor_in_place(&mut lz_bits[t], &lz_i);
+                    }
+                }
+            }
+        }
     }
+
+    let logical_z_ops = lz_bits
+        .iter()
+        .map(|v| bits_to_indices(v, num_data))
+        .collect();
+    let logical_x_ops = lx_bits
+        .iter()
+        .map(|v| bits_to_indices(v, num_data))
+        .collect();
+
     Ok(CssParityCode {
         num_data,
         hx_checks,
@@ -570,12 +724,28 @@ pub fn sample_qec_syndromes(
             )));
         }
     };
+    const MAX_QEC_BUFFER_BYTES: usize = 512 * 1024 * 1024;
     let n_rounds = rounds.max(1);
     let checks_per_round = code.hx_checks.len() + code.hz_checks.len();
-    let num_detectors = checks_per_round * n_rounds;
+    let num_detectors = checks_per_round.checked_mul(n_rounds).ok_or_else(|| {
+        BurgQCoreError::IncompatibleConfiguration("QEC detector count overflow".into())
+    })?;
     let num_logicals = code.logical_x_ops.len() + code.logical_z_ops.len();
-    // Each depolarizing error applies X, Z, or Y (=X+Z) with p/3 each
-    let p_thresh = ((phys_error_rate * 2.0 / 3.0) * (u64::MAX as f64)) as u64;
+    let det_total = shots.checked_mul(num_detectors).ok_or_else(|| {
+        BurgQCoreError::IncompatibleConfiguration("QEC detector buffer size overflow".into())
+    })?;
+    let log_total = shots.checked_mul(num_logicals).ok_or_else(|| {
+        BurgQCoreError::IncompatibleConfiguration("QEC logical buffer size overflow".into())
+    })?;
+    if det_total.saturating_add(log_total) > MAX_QEC_BUFFER_BYTES {
+        return Err(BurgQCoreError::IncompatibleConfiguration(format!(
+            "Requested QEC sample buffers exceed maximum budget ({MAX_QEC_BUFFER_BYTES} bytes)"
+        )));
+    }
+    // Exact single-qubit depolarizing channel: P(X)=P(Z)=P(Y)=p/3, P(I)=1-p
+    let p_x_thresh = ((phys_error_rate / 3.0) * (u64::MAX as f64)) as u64;
+    let p_xz_thresh = ((phys_error_rate * 2.0 / 3.0) * (u64::MAX as f64)) as u64;
+    let p_all_thresh = (phys_error_rate * (u64::MAX as f64)) as u64;
     let meas_thresh = (phys_error_rate * (u64::MAX as f64)) as u64;
 
     // Precompute sparse reverse lookup: data_qubit -> check indices
@@ -616,17 +786,26 @@ pub fn sample_qec_syndromes(
             for rd in 0..n_rounds {
                 for q in 0..n_data {
                     st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                    let r1 = st ^ (st >> 31);
-                    if r1 < p_thresh {
+                    let r = st ^ (st >> 31);
+                    if r < p_x_thresh {
+                        // Pauli X error
                         x_err[q] ^= 1;
                         for &ci in &z_adj[q] {
                             syn_z[ci] ^= 1;
                         }
-                    }
-                    st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                    let r2 = st ^ (st >> 31);
-                    if r2 < p_thresh {
+                    } else if r < p_xz_thresh {
+                        // Pauli Z error
                         z_err[q] ^= 1;
+                        for &ci in &x_adj[q] {
+                            syn_x[ci] ^= 1;
+                        }
+                    } else if r < p_all_thresh {
+                        // Pauli Y (= X * Z) error
+                        x_err[q] ^= 1;
+                        z_err[q] ^= 1;
+                        for &ci in &z_adj[q] {
+                            syn_z[ci] ^= 1;
+                        }
                         for &ci in &x_adj[q] {
                             syn_x[ci] ^= 1;
                         }
@@ -749,7 +928,37 @@ mod tests {
         assert_eq!(dets_q.len(), 128 * nd_q);
         assert_eq!(logs_q.len(), 128 * nl_q);
         assert_eq!(nd_q, 144);
-        assert_eq!(nl_q, 12);
+        assert_eq!(nl_q, 24);
+
+        // Verify exact CSS & symplectic identities for [[72, 12, 6]] and [[144, 12, 12]]
+        for n_code in [72usize, 144usize] {
+            let code = build_bivariate_bicycle_qldpc(n_code).unwrap();
+            assert_eq!(code.logical_x_ops.len(), 12);
+            assert_eq!(code.logical_z_ops.len(), 12);
+            let overlap_parity = |a: &[usize], b: &[usize]| -> usize {
+                a.iter().filter(|q| b.contains(q)).count() & 1
+            };
+            for lz in &code.logical_z_ops {
+                for hx in &code.hx_checks {
+                    assert_eq!(overlap_parity(hx, lz), 0, "H_X * L_Z^T != 0 for n={n_code}");
+                }
+            }
+            for lx in &code.logical_x_ops {
+                for hz in &code.hz_checks {
+                    assert_eq!(overlap_parity(hz, lx), 0, "H_Z * L_X^T != 0 for n={n_code}");
+                }
+            }
+            for (i, lx) in code.logical_x_ops.iter().enumerate() {
+                for (j, lz) in code.logical_z_ops.iter().enumerate() {
+                    let expected = usize::from(i == j);
+                    assert_eq!(
+                        overlap_parity(lx, lz),
+                        expected,
+                        "L_X[{i}] * L_Z[{j}] != {expected} for n={n_code}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

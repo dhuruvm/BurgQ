@@ -10,6 +10,7 @@ from typing import Any
 
 import click
 
+from burgq import __version__ as _BURGQ_VERSION
 from burgq.brand import GITHUB_REPO_URL, PUBLISHER
 from burgq.tui import (
     THEME_ORDER,
@@ -60,6 +61,16 @@ def _get_session(ctx: click.Context) -> StudioSession:
     return _build_session()
 
 
+def _require_torch(cmd_name: str) -> None:
+    """Fail with a clean user-facing message when a PyTorch command runs in a bare install."""
+    try:
+        import torch  # noqa: F401
+    except ImportError as exc:
+        raise click.ClickException(
+            f"'burgq {cmd_name}' requires PyTorch. Install with: pip install \"burgq[torch]\""
+        ) from exc
+
+
 def _rust_info_safe() -> dict[str, Any]:
     try:
         from burgq import _burgq_core
@@ -67,16 +78,14 @@ def _rust_info_safe() -> dict[str, Any]:
         return dict(_burgq_core.rust_core_info())
     except Exception:
         try:
-            from importlib.metadata import version as _pkg_version
-
-            ver = _pkg_version("burgq")
+            from burgq import __version__ as ver
         except Exception:
-            ver = "3.0.0"
+            ver = "3.1.0"
         return {
             "crate_version": ver,
             "crate_count": 13,
             "rayon_threads": "?",
-            "max_simulator_qubits": 24,
+            "max_simulator_qubits": 26,
             "max_mps_qubits": 256,
             "max_clifford_qubits": 4096,
         }
@@ -96,7 +105,13 @@ def _env_pills(session: StudioSession) -> str:
     ic = session.icons
     c = session.color
     ri = _rust_info_safe()
-    rust_pill = fg_bold(th.success_rgb, f"{ic.ok} Rust {ri.get('crate_count', 13)} crates (v{ri.get('crate_version', '3.0.1')})", c)
+    from burgq import __version__ as _bq_ver
+
+    rust_pill = fg_bold(
+        th.success_rgb,
+        f"{ic.ok} Rust {ri.get('crate_count', 13)} crates (v{ri.get('crate_version', _bq_ver)})",
+        c,
+    )
     try:
         import torch
 
@@ -177,6 +192,7 @@ def _render_info_card(session: StudioSession, data: dict[str, Any]) -> str:
 def _collect_doctor_checks() -> tuple[bool, dict[str, dict[str, object]]]:
     from burgq.backends import AzureQuantumBackend, IBMQuantumBackend, get_backend
     from burgq.compiler import build_circuit_spec
+    from burgq.errors import BackendUnavailableError
 
     checks: dict[str, dict[str, object]] = {}
 
@@ -212,6 +228,14 @@ def _collect_doctor_checks() -> tuple[bool, dict[str, dict[str, object]]]:
         c = build_circuit_spec("variational", qubits=2, n_layers=1)
         q_res = get_backend("qsharp").execute_batch_forward(c, [[0.2, -0.3]], [0.1] * c.num_weights, shots=None)
         checks["qsharp_simulator"] = {"ok": True, "optional": True, "sample_output": q_res.expectations[0]}
+    except BackendUnavailableError as exc:
+        checks["qsharp_simulator"] = {
+            "ok": True,
+            "optional": True,
+            "installed": False,
+            "detail": 'Not installed (optional: pip install "burgq[qsharp]")',
+            "error": str(exc),
+        }
     except Exception as exc:
         is_missing = "not installed" in str(exc).lower()
         checks["qsharp_simulator"] = {
@@ -228,6 +252,14 @@ def _collect_doctor_checks() -> tuple[bool, dict[str, dict[str, object]]]:
         c = build_circuit_spec("variational", qubits=2, n_layers=1)
         ir = QSharpBackend().compile_qir(c, [0.2, -0.3], [0.1] * c.num_weights, target_profile="base")
         checks["qir_compiler"] = {"ok": "__quantum__qis__" in ir, "optional": True, "ir_bytes": len(ir.encode("utf-8"))}
+    except BackendUnavailableError as exc:
+        checks["qir_compiler"] = {
+            "ok": True,
+            "optional": True,
+            "installed": False,
+            "detail": 'Not installed (optional: pip install "burgq[qsharp]")',
+            "error": str(exc),
+        }
     except Exception as exc:
         is_missing = "not installed" in str(exc).lower()
         checks["qir_compiler"] = {
@@ -705,7 +737,7 @@ def run_interactive_shell(session: StudioSession) -> None:
 
 
 @click.group(invoke_without_command=True)
-@click.version_option(package_name="burgq", prog_name="BURG Q (Obscuro Studio)")
+@click.version_option(version=_BURGQ_VERSION, prog_name="BURG Q (Obscuro Studio)")
 @click.option("--theme", type=click.Choice(THEME_ORDER, case_sensitive=False), default=None, help="Color scheme for banners, icons, and panels.")
 @click.option("--art", type=click.Choice(["auto", "burgq", "icon", "wordmark", "gemini", "network"], case_sensitive=False), default="auto", help="Banner artwork style.")
 @click.option("--ascii", "ascii_only", is_flag=True, help="Use pure 7-bit ASCII icons, borders, and banners.")
@@ -758,8 +790,8 @@ def icon(ctx: click.Context, mini: bool) -> None:
 
 @main.command("circuit")
 @click.option("--circuit", "circuit_name", default="variational", show_default=True)
-@click.option("--qubits", default=4, type=int, show_default=True)
-@click.option("--layers", default=1, type=int, show_default=True)
+@click.option("--qubits", default=4, type=click.IntRange(1, 256), show_default=True)
+@click.option("--layers", default=1, type=click.IntRange(1, 256), show_default=True)
 @click.pass_context
 def circuit_cmd(ctx: click.Context, circuit_name: str, qubits: int, layers: int) -> None:
     """Draw a color-coded multi-wire ASCII/Unicode quantum circuit diagram."""
@@ -805,8 +837,8 @@ def doctor(ctx: click.Context, json_out: bool) -> None:
 
 @main.command("compile")
 @click.option("--circuit", default="variational", show_default=True)
-@click.option("--qubits", default=4, type=int, show_default=True)
-@click.option("--layers", default=2, type=int, show_default=True)
+@click.option("--qubits", default=4, type=click.IntRange(1, 256), show_default=True)
+@click.option("--layers", default=2, type=click.IntRange(1, 256), show_default=True)
 @click.option("--backend", default="rust_simulator", show_default=True)
 @click.option("--gradient", default="auto", show_default=True)
 @click.option("--format", "fmt", default="mlir", type=click.Choice(["mlir", "bhir", "openqasm3"]), show_default=True)
@@ -826,10 +858,10 @@ def compile_cmd(circuit: str, qubits: int, layers: int, backend: str, gradient: 
 
 @main.command()
 @click.option("--circuit", default="variational", show_default=True)
-@click.option("--qubits", default=4, type=int, show_default=True)
-@click.option("--layers", default=1, type=int, show_default=True)
+@click.option("--qubits", default=4, type=click.IntRange(1, 256), show_default=True)
+@click.option("--layers", default=1, type=click.IntRange(1, 256), show_default=True)
 @click.option("--backend", default="rust_simulator", show_default=True)
-@click.option("--shots", default=None, type=int)
+@click.option("--shots", default=None, type=click.IntRange(1))
 @click.option("--seed", default=42, type=int, show_default=True)
 @click.option("--pretty", is_flag=True, help="Render themed panel with signed expectation bars.")
 @click.pass_context
@@ -851,8 +883,8 @@ def simulate(ctx: click.Context, circuit: str, qubits: int, layers: int, backend
 
 @main.command()
 @click.option("--circuit", default="variational", show_default=True)
-@click.option("--qubits", default=4, type=int, show_default=True)
-@click.option("--layers", default=1, type=int, show_default=True)
+@click.option("--qubits", default=4, type=click.IntRange(1, 20), show_default=True)
+@click.option("--layers", default=1, type=click.IntRange(1, 256), show_default=True)
 @click.option("--profile", default="base", type=click.Choice(["base", "adaptive_ri", "adaptive_rif"]), show_default=True)
 def qir(circuit: str, qubits: int, layers: int, profile: str) -> None:
     """Compile a BURG Q circuit through Q# to authentic QIR LLVM IR."""
@@ -867,18 +899,19 @@ def qir(circuit: str, qubits: int, layers: int, profile: str) -> None:
 
 
 @main.command("verify-gradients")
-@click.option("--qubits", default=3, type=int, show_default=True)
+@click.option("--qubits", default=3, type=click.IntRange(1, 26), show_default=True)
 @click.option("--circuit", default="strongly_entangling", show_default=True)
-@click.option("--layers", default=1, type=int, show_default=True)
+@click.option("--layers", default=1, type=click.IntRange(1, 64), show_default=True)
 @click.option("--gradient", default="adjoint", show_default=True)
 @click.option("--backend", default="rust_simulator", show_default=True)
-@click.option("--tol", default=1e-5, type=float, show_default=True)
+@click.option("--tol", default=1e-5, type=click.FloatRange(min=1e-12), show_default=True)
 @click.option("--pretty", is_flag=True, help="Render themed gradient verification card.")
 @click.pass_context
 def verify_gradients_cmd(
     ctx: click.Context, qubits: int, circuit: str, layers: int, gradient: str, backend: str, tol: float, pretty: bool
 ) -> None:
     """Compare analytical quantum gradients against central finite differences."""
+    _require_torch("verify-gradients")
     from burgq.layers import QuantumLayer
     from burgq.training.gradients import verify_layer_gradients
 
@@ -903,8 +936,8 @@ def verify_gradients_cmd(
 @click.option("--recipe", default=None, type=click.Path(exists=True), help="Run a declarative YAML recipe.")
 @click.option("--set", "overrides", multiple=True, help="Override recipe key=value (repeatable).")
 @click.option("--dataset", default="moons", type=click.Choice(["moons", "iris", "parity"]), show_default=True)
-@click.option("--epochs", default=15, type=int, show_default=True)
-@click.option("--qubits", default=4, type=int, show_default=True)
+@click.option("--epochs", default=15, type=click.IntRange(1), show_default=True)
+@click.option("--qubits", default=4, type=click.IntRange(1, 26), show_default=True)
 @click.option("--backend", default="rust_simulator", show_default=True)
 @click.option("--seed", default=42, type=int, show_default=True)
 @click.option("--checkpoint-dir", default=None, type=str)
@@ -922,7 +955,8 @@ def train(
     checkpoint_dir: str | None,
     json_out: bool,
 ) -> None:
-    """Train a hybrid classifier or execute a declarative YAML v3.0 recipe."""
+    """Train a hybrid classifier or execute a declarative YAML v3 recipe."""
+    _require_torch("train")
     if recipe is not None:
         from burgq.recipes import run_recipe
 
@@ -965,17 +999,23 @@ def train(
 @main.command()
 @click.option("--output-dir", default="benchmarks/results", show_default=True)
 @click.option("--quick", is_flag=True, help="Run reduced benchmark configuration.")
-def benchmark(output_dir: str, quick: bool) -> None:
+@click.option("--script", "script_override", default=None, type=click.Path(exists=True, dir_okay=False), help="Explicit path to a trusted benchmark script.")
+def benchmark(output_dir: str, quick: bool, script_override: str | None) -> None:
     """Run the reproducible BURG Q benchmark suite and write JSON + Markdown reports."""
     import importlib.util
 
-    script_path = Path(__file__).resolve().parents[2] / "benchmarks" / "run_benchmarks.py"
+    _require_torch("benchmark")
+    if script_override is not None:
+        script_path = Path(script_override).resolve()
+    else:
+        script_path = Path(__file__).resolve().parents[2] / "benchmarks" / "run_benchmarks.py"
     if not script_path.is_file():
-        script_path = Path.cwd() / "benchmarks" / "run_benchmarks.py"
-    if not script_path.is_file():
-        raise click.ClickException(f"Benchmark script not found at {script_path}")
+        raise click.ClickException(
+            f"Benchmark script not found at {script_path}. Pass --script /path/to/run_benchmarks.py explicitly."
+        )
     spec = importlib.util.spec_from_file_location("burgq_benchmarks", script_path)
-    assert spec is not None and spec.loader is not None
+    if spec is None or spec.loader is None:
+        raise click.ClickException(f"Unable to load benchmark module from {script_path}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     report = mod.run_all_benchmarks(output_dir=Path(output_dir), quick=quick)
@@ -985,13 +1025,14 @@ def benchmark(output_dir: str, quick: bool) -> None:
 
 @main.command("inspect-checkpoint")
 @click.argument("path", type=click.Path(exists=True))
+@click.option("--pubkey-hex", default=None, type=str, help="Expected 64-hex Ed25519 verifying key for BQCKPT03.")
 @click.option("--pretty", is_flag=True, help="Render themed checkpoint verification card.")
 @click.pass_context
-def inspect_ckpt_cmd(ctx: click.Context, path: str, pretty: bool) -> None:
+def inspect_ckpt_cmd(ctx: click.Context, path: str, pubkey_hex: str | None, pretty: bool) -> None:
     """Cryptographically verify and inspect a BURG Q checkpoint file."""
     from burgq.training.checkpoints import inspect_checkpoint
 
-    info = inspect_checkpoint(path)
+    info = inspect_checkpoint(path, expected_pubkey_hex=pubkey_hex)
     if pretty:
         click.echo(_render_ckpt_card(_get_session(ctx), info))
     else:
@@ -1023,7 +1064,7 @@ def memory_cmd(ctx: click.Context, json_out: bool) -> None:
 
 @main.command("jobs")
 @click.option("--db-path", default=None, type=str, help="Custom SQLite JobLedger path.")
-@click.option("--limit", default=20, type=int, show_default=True, help="Maximum jobs to display.")
+@click.option("--limit", default=20, type=click.IntRange(0), show_default=True, help="Maximum jobs to display.")
 @click.option("--cancel", "cancel_id", default=None, type=str, help="Mark a recorded job ID as CANCELLED.")
 @click.option("--json-out", is_flag=True, help="Emit output as JSON.")
 @click.pass_context
@@ -1040,7 +1081,7 @@ def jobs_cmd(ctx: click.Context, db_path: str | None, limit: int, cancel_id: str
         if ok:
             click.echo(f"Marked job '{cancel_id}' as CANCELLED.")
         else:
-            click.echo(f"Job '{cancel_id}' not found in ledger.")
+            click.echo(f"Job '{cancel_id}' not found or not in SUBMITTED state.")
         return
 
     jobs = ledger.list_jobs(limit=limit)
@@ -1053,8 +1094,13 @@ def jobs_cmd(ctx: click.Context, db_path: str | None, limit: int, cancel_id: str
 def _collect_dist_doctor() -> dict[str, Any]:
     import importlib.util
 
-    def _has(mod: str) -> bool:
-        return importlib.util.find_spec(mod) is not None
+    def _has(mod: str, *, require_origin: bool = False) -> bool:
+        spec = importlib.util.find_spec(mod)
+        if spec is None:
+            return False
+        if require_origin:
+            return spec.origin is not None
+        return spec.origin is not None or spec.submodule_search_locations is not None
 
     torch_info: dict[str, Any] = {"installed": _has("torch"), "cuda": False, "mps": False}
     if torch_info["installed"]:
@@ -1084,7 +1130,8 @@ def _collect_dist_doctor() -> dict[str, Any]:
             "onnx": _has("onnx"),
             "vllm": _has("vllm"),
             "lm_eval": _has("lm_eval"),
-            "qdk": _has("qdk"),
+            "qdk": _has("qdk", require_origin=True),
+            "qsharp": _has("qsharp", require_origin=True),
             "qiskit": _has("qiskit"),
         },
     }
@@ -1101,10 +1148,33 @@ def dist_doctor_cmd(json_out: bool) -> None:
 @main.command("export")
 @click.option("--format", "fmt", default="safetensors", show_default=True)
 @click.option("--output", "output_path", required=True, type=click.Path())
-@click.option("--qubits", default=2, type=int, show_default=True)
-@click.option("--layers", default=1, type=int, show_default=True)
+@click.option("--qubits", default=2, type=click.IntRange(1, 256), show_default=True)
+@click.option("--layers", default=1, type=click.IntRange(1, 256), show_default=True)
 def export_cmd(fmt: str, output_path: str, qubits: int, layers: int) -> None:
     """Export a demo/checkpoint model or quantum circuit to SafeTensors, PEFT, GGUF, MLIR, OpenQASM 3, or QIR."""
+    fmt_l = fmt.lower()
+    if fmt_l in ("mlir", "bhir", "openqasm3", "qasm", "qir"):
+        from burgq.compiler import build_circuit_spec, compile_circuit
+
+        spec = build_circuit_spec("variational", qubits=qubits, n_layers=layers)
+        art = compile_circuit(spec, backend_name="rust_simulator")
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if fmt_l == "mlir":
+            out.write_text(art.mlir_text, encoding="utf-8")
+        elif fmt_l == "bhir":
+            out.write_text(art.bhir_json, encoding="utf-8")
+        elif fmt_l in ("openqasm3", "qasm"):
+            out.write_text(art.to_openqasm3([0.0] * spec.num_inputs, [0.0] * spec.num_weights), encoding="utf-8")
+        else:
+            from burgq.backends.qsharp_backend import QSharpBackend
+
+            ir = QSharpBackend().compile_qir(spec, [0.0] * spec.num_inputs, [0.0] * spec.num_weights, target_profile="base")
+            out.write_text(ir, encoding="utf-8")
+        click.echo(json.dumps({"format": fmt, "output": str(out), "exists": out.exists()}, indent=2))
+        return
+
+    _require_torch("export")
     from burgq.export import export_model
     from burgq.layers import QuantumLayer
 
@@ -1115,9 +1185,10 @@ def export_cmd(fmt: str, output_path: str, qubits: int, layers: int) -> None:
 
 @main.command("eval")
 @click.option("--suite", default="quantum_diagnostics", show_default=True)
-@click.option("--qubits", default=4, type=int, show_default=True)
+@click.option("--qubits", default=4, type=click.IntRange(1, 26), show_default=True)
 def eval_cmd(suite: str, qubits: int) -> None:
-    """Run quick BURG Q v3.0 evaluation diagnostics (quantum_diagnostics, perplexity)."""
+    """Run quick BURG Q v3 evaluation diagnostics (quantum_diagnostics, perplexity)."""
+    _require_torch("eval")
     from burgq import HybridModel, layers
     from burgq.eval import evaluate_quantum_diagnostics
 
@@ -1145,10 +1216,12 @@ def eval_cmd(suite: str, qubits: int) -> None:
 
 @main.command("serve")
 @click.option("--host", default="127.0.0.1", show_default=True)
-@click.option("--port", default=8000, type=int, show_default=True)
+@click.option("--port", default=8000, type=click.IntRange(1, 65535), show_default=True)
 @click.option("--model-dir", default=None, type=click.Path(exists=True))
-def serve_cmd(host: str, port: int, model_dir: str | None) -> None:
+@click.option("--api-key", default=None, type=str, help="Require Bearer API key on all API and /metrics requests.")
+def serve_cmd(host: str, port: int, model_dir: str | None, api_key: str | None) -> None:
     """Start an OpenAI-compatible local HTTP server (`/health`, `/v1/models`, `/v1/chat/completions`)."""
+    _require_torch("serve")
     from burgq.data_pipeline import SimpleByteTokenizer
     from burgq.llm import BurgQLMConfig, FastQuantumModel
     from burgq.serve import create_openai_server
@@ -1161,7 +1234,7 @@ def serve_cmd(host: str, port: int, model_dir: str | None) -> None:
             BurgQLMConfig(vocab_size=tok.vocab_size, hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1),
             device="auto",
         )
-    server, url = create_openai_server(model, tok, host=host, port=port)
+    server, url = create_openai_server(model, tok, host=host, port=port, api_key=api_key)
     click.echo(f"BURG Q OpenAI-compatible server listening at {url}")
     server.serve_forever()
 

@@ -3,9 +3,15 @@ name: CI
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
     branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,6 +20,7 @@ jobs:
   rust-and-python:
     name: Build & Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -56,49 +63,101 @@ jobs:
           python -m maturin build --release --out dist --interpreter python
           python -m pip install --force-reinstall --no-deps dist/*.whl
 
+      - name: Verify wheel layout (no top-level qsharp/ namespace pollution)
+        shell: bash
+        run: |
+          python -c '
+          import glob, zipfile
+          whls = glob.glob("dist/*.whl")
+          assert whls, "No wheel built"
+          with zipfile.ZipFile(whls[0]) as zf:
+              names = zf.namelist()
+              bad = [n for n in names if n.startswith("qsharp/")]
+              assert not bad, f"Wheel pollutes top-level qsharp/: {bad}"
+              assert any(n == "burgq/_qsharp/qsharp.json" for n in names), "Missing burgq/_qsharp/qsharp.json in wheel"
+          print("Wheel layout verified:", whls[0])
+          '
+
       - name: Run full pytest suite
         run: pytest tests/ -v
 
       - name: CLI smoke checks
         shell: bash
         run: |
+          burgq --version
           burgq info
           burgq doctor
           burgq memory
+          burgq simulate --backend mps_simulator --pretty
           burgq jobs --limit 5
           burgq verify-gradients
           burgq qir > /dev/null
 
-  build-wheels:
-    name: Build Wheel (${{ matrix.os }}, Python ${{ matrix.python-version }})
+  bare-wheel-smoke:
+    name: Bare Torch-Free Wheel Smoke (${{ matrix.os }})
     needs: rust-and-python
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ["3.11"]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Set up Python ${{ matrix.python-version }}
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.12"
 
       - name: Install Rust 1.85.0 toolchain
         uses: dtolnay/rust-toolchain@1.85.0
 
-      - name: Build abi3-py311 wheel with maturin
-        uses: PyO3/maturin-action@v1
-        with:
-          command: build
-          args: --release --out dist
-          manylinux: "2_28"
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
 
-      - name: Upload wheel artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: burgq-wheel-${{ matrix.os }}-abi3
-          path: dist/*.whl
+      - name: Build abi3 wheel
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip "maturin>=1.7,<2.0"
+          python -m maturin build --release --out dist --interpreter python
+
+      - name: Smoke-test wheel in isolated Torch-free venv outside repo
+        shell: bash
+        run: |
+          WHEEL_PATH=$(python -c 'import glob, os; print(os.path.abspath(glob.glob("dist/*.whl")[0]))')
+          SMOKE_DIR=$(python -c 'import tempfile; print(tempfile.mkdtemp(prefix="burgq_bare_"))')
+          cd "$SMOKE_DIR"
+          python -m venv venv
+          if [ -f "venv/Scripts/python.exe" ]; then
+            VPY="venv/Scripts/python.exe"
+            VCLI="venv/Scripts/burgq.exe"
+          else
+            VPY="venv/bin/python"
+            VCLI="venv/bin/burgq"
+          fi
+          "$VPY" -m pip install --upgrade pip
+          "$VPY" -m pip install "$WHEEL_PATH"
+          "$VPY" -c '
+          import pathlib, sysconfig
+          sp = pathlib.Path(sysconfig.get_paths()["purelib"])
+          assert not (sp / "qsharp").exists(), f"Top-level qsharp/ leaked into {sp}"
+          import burgq
+          assert (pathlib.Path(burgq.__file__).parent / "_qsharp" / "qsharp.json").is_file()
+          try:
+              import torch
+              raise AssertionError("torch should not be installed in bare smoke venv")
+          except ImportError:
+              pass
+          print("Bare import & layout OK:", burgq.__version__)
+          '
+          "$VCLI" --version
+          "$VCLI" --ascii --no-color info
+          "$VCLI" --ascii --no-color doctor
+          "$VCLI" --ascii --no-color memory
+          "$VCLI" --ascii --no-color simulate --backend mps_simulator --pretty
+          "$VCLI" --ascii --no-color circuit
+          "$VCLI" --ascii --no-color jobs --limit 5
+          "$VCLI" export --format mlir --output "$SMOKE_DIR/out.mlir"
+          test -s "$SMOKE_DIR/out.mlir"

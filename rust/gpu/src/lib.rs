@@ -11,7 +11,7 @@ use burgq_core::{
     BurgQCoreError, CircuitSpec, ExecutionMetadata, Observable, ParamExpr, Pauli,
     MAX_SIMULATOR_QUBITS,
 };
-use burgq_memory::BudgetGuard;
+use burgq_memory::{estimate_state_bytes, BudgetGuard};
 use burgq_scheduler::map_parallel;
 use burgq_tensors::{gate_matrix_1q, StateVector, StateVectorF32};
 use num_complex::{Complex32, Complex64};
@@ -58,6 +58,7 @@ pub fn simulate_contiguous_f32(
     inputs: &[f64],
     weights: &[f64],
 ) -> Result<Vec<f64>, BurgQCoreError> {
+    circuit.validate()?;
     if circuit.num_qubits == 0 || circuit.num_qubits > MAX_GPU_QUBITS {
         return Err(BurgQCoreError::IncompatibleConfiguration(format!(
             "Contiguous accelerator supports 1..={MAX_GPU_QUBITS} qubits, got {}",
@@ -89,6 +90,7 @@ pub fn simulate_contiguous_f64(
     inputs: &[f64],
     weights: &[f64],
 ) -> Result<Vec<f64>, BurgQCoreError> {
+    circuit.validate()?;
     if circuit.num_qubits == 0 || circuit.num_qubits > MAX_SIMULATOR_QUBITS {
         return Err(BurgQCoreError::IncompatibleConfiguration(format!(
             "Exact fp64 contiguous simulator supports 1..={MAX_SIMULATOR_QUBITS} qubits, got {}",
@@ -118,13 +120,23 @@ pub fn execute_contiguous_sv_forward(
     weights: &[f64],
     use_f32: bool,
 ) -> Result<(Vec<f64>, ExecutionMetadata), BurgQCoreError> {
+    const MAX_BATCH_SIZE: usize = 1_000_000;
+    circuit.validate()?;
+    if batch_size > MAX_BATCH_SIZE {
+        return Err(BurgQCoreError::IncompatibleConfiguration(format!(
+            "batch_size ({batch_size}) exceeds maximum allowed ({MAX_BATCH_SIZE})"
+        )));
+    }
     let start = Instant::now();
     let n_in = circuit.num_inputs;
     let n_obs = circuit.observables.len();
-    if inputs_flat.len() != batch_size.saturating_mul(n_in) {
+    let expected_in = batch_size.checked_mul(n_in).ok_or_else(|| {
+        BurgQCoreError::ShapeMismatch("batch_size * num_inputs overflow".into())
+    })?;
+    if inputs_flat.len() != expected_in {
         return Err(BurgQCoreError::ParameterCountMismatch {
             kind: "contiguous_inputs".into(),
-            expected: batch_size.saturating_mul(n_in),
+            expected: expected_in,
             got: inputs_flat.len(),
         });
     }
@@ -220,17 +232,46 @@ pub fn execute_contiguous_sv_vjp(
     grad_out_flat: &[f64],
     compute_input_grad: bool,
 ) -> Result<ContiguousVjpOutput, BurgQCoreError> {
+    const MAX_BATCH_SIZE: usize = 1_000_000;
+    circuit.validate()?;
+    if circuit.num_qubits == 0 || circuit.num_qubits > MAX_SIMULATOR_QUBITS {
+        return Err(BurgQCoreError::IncompatibleConfiguration(format!(
+            "Contiguous VJP supports 1..={MAX_SIMULATOR_QUBITS} qubits, got {}",
+            circuit.num_qubits
+        )));
+    }
+    if batch_size > MAX_BATCH_SIZE {
+        return Err(BurgQCoreError::IncompatibleConfiguration(format!(
+            "batch_size ({batch_size}) exceeds maximum allowed ({MAX_BATCH_SIZE})"
+        )));
+    }
     let start = Instant::now();
     let n_in = circuit.num_inputs;
     let n_w = circuit.num_weights;
     let n_obs = circuit.observables.len();
-    if inputs_flat.len() != batch_size.saturating_mul(n_in)
-        || grad_out_flat.len() != batch_size.saturating_mul(n_obs)
-    {
+    let expected_in = batch_size.checked_mul(n_in).ok_or_else(|| {
+        BurgQCoreError::ShapeMismatch("batch_size * num_inputs overflow".into())
+    })?;
+    let expected_go = batch_size.checked_mul(n_obs).ok_or_else(|| {
+        BurgQCoreError::ShapeMismatch("batch_size * num_observables overflow".into())
+    })?;
+    if inputs_flat.len() != expected_in {
         return Err(BurgQCoreError::ParameterCountMismatch {
-            kind: "contiguous_vjp".into(),
-            expected: batch_size.saturating_mul(n_in),
+            kind: "contiguous_vjp_inputs".into(),
+            expected: expected_in,
             got: inputs_flat.len(),
+        });
+    }
+    if grad_out_flat.len() != expected_go {
+        return Err(BurgQCoreError::ParameterCountMismatch {
+            kind: "contiguous_vjp_grad_out".into(),
+            expected: expected_go,
+            got: grad_out_flat.len(),
+        });
+    }
+    if grad_out_flat.iter().any(|v| !v.is_finite()) {
+        return Err(BurgQCoreError::NonFiniteValue {
+            context: "contiguous_vjp grad_out_flat".into(),
         });
     }
     let idxs: Vec<usize> = (0..batch_size).collect();
@@ -245,6 +286,10 @@ pub fn execute_contiguous_sv_vjp(
         } else {
             &grad_out_flat[bi * n_obs..(bi + 1) * n_obs]
         };
+        circuit.validate_params(x, weights)?;
+        let _guard = BudgetGuard::try_reserve(
+            estimate_state_bytes(circuit.num_qubits, false).saturating_mul(4),
+        )?;
         let mut psi = StateVector::zero(circuit.num_qubits)?;
         let mut angles = Vec::with_capacity(circuit.gates.len());
         for g in &circuit.gates {

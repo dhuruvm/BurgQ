@@ -53,18 +53,22 @@ fn parse_gradient_method(
     perturbation: f64,
     spsa_samples: usize,
 ) -> PyResult<GradientMethod> {
-    match method.to_ascii_lowercase().as_str() {
-        "adjoint" => Ok(GradientMethod::Adjoint),
-        "parameter_shift" | "param_shift" => Ok(GradientMethod::ParameterShift),
-        "finite_diff" | "finite_difference" => Ok(GradientMethod::FiniteDiff { epsilon }),
-        "spsa" => Ok(GradientMethod::Spsa {
+    let gm = match method.to_ascii_lowercase().as_str() {
+        "adjoint" => GradientMethod::Adjoint,
+        "parameter_shift" | "param_shift" => GradientMethod::ParameterShift,
+        "finite_diff" | "finite_difference" => GradientMethod::FiniteDiff { epsilon },
+        "spsa" => GradientMethod::Spsa {
             perturbation,
-            num_samples: spsa_samples.max(1),
-        }),
-        other => Err(PyValueError::new_err(format!(
-            "Unknown gradient method '{other}'. Expected: adjoint, parameter_shift, finite_diff, spsa"
-        ))),
-    }
+            num_samples: spsa_samples,
+        },
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "Unknown gradient method '{other}'. Expected: adjoint, parameter_shift, finite_diff, spsa"
+            )));
+        }
+    };
+    gm.validate().map_err(to_py_err)?;
+    Ok(gm)
 }
 
 fn parse_pauli_basis(basis: Option<Vec<String>>) -> PyResult<Option<Vec<Pauli>>> {
@@ -272,6 +276,11 @@ impl PyCircuitSpec {
     fn add_observable(&mut self, spec: &str) -> PyResult<()> {
         let obs = parse_observable(spec).map_err(to_py_err)?;
         for t in &obs.terms {
+            if !t.coeff.is_finite() {
+                return Err(to_py_err(BurgQCoreError::NonFiniteValue {
+                    context: format!("observable '{}' coefficient", obs.name),
+                }));
+            }
             for &(q, _) in &t.ops {
                 if q >= self.inner.num_qubits {
                     return Err(to_py_err(BurgQCoreError::QubitOutOfBounds {
@@ -288,16 +297,32 @@ impl PyCircuitSpec {
     fn add_observable_terms(&mut self, name: String, terms: Vec<(f64, Vec<(usize, String)>)>) -> PyResult<()> {
         let mut parsed = Vec::with_capacity(terms.len());
         for (coeff, ops) in terms {
+            if !coeff.is_finite() {
+                return Err(to_py_err(BurgQCoreError::NonFiniteValue {
+                    context: format!("observable '{name}' coefficient"),
+                }));
+            }
             let mut p_ops = Vec::with_capacity(ops.len());
+            let mut seen = std::collections::BTreeSet::new();
             for (q, ps) in ops {
+                if q >= self.inner.num_qubits {
+                    return Err(to_py_err(BurgQCoreError::QubitOutOfBounds {
+                        index: q,
+                        num_qubits: self.inner.num_qubits,
+                    }));
+                }
                 let c = ps.chars().next().ok_or_else(|| PyValueError::new_err("Empty Pauli"))?;
                 let p = Pauli::from_char(c).map_err(to_py_err)?;
+                if p != Pauli::I && !seen.insert(q) {
+                    return Err(to_py_err(BurgQCoreError::IncompatibleConfiguration(format!(
+                        "Observable '{name}' contains duplicate Pauli operator on qubit {q}"
+                    ))));
+                }
                 p_ops.push((q, p));
             }
             parsed.push(PauliTerm::new(coeff, p_ops));
         }
         self.inner.observables.push(Observable { name, terms: parsed });
-        self.inner.validate().map_err(to_py_err)?;
         Ok(())
     }
 
@@ -694,8 +719,14 @@ fn run_batch_forward_bytes<'py>(
 ) -> PyResult<(Bound<'py, PyBytes>, PyExecutionMetadata)> {
     let flat_x = decode_f64_le(inputs_bytes, "inputs_bytes")?;
     let weights = decode_f64_le(weights_bytes, "weights_bytes")?;
+    if batch_size > 1_000_000 {
+        return Err(PyValueError::new_err("batch_size exceeds maximum limit (1_000_000)"));
+    }
     let n_in = circuit.inner.num_inputs;
-    if batch_size * n_in != flat_x.len() {
+    let expected_x = batch_size
+        .checked_mul(n_in)
+        .ok_or_else(|| PyValueError::new_err("batch_size * num_inputs overflow"))?;
+    if expected_x != flat_x.len() {
         return Err(PyValueError::new_err(format!(
             "inputs_bytes len {} != batch_size ({batch_size}) * num_inputs ({n_in})",
             flat_x.len()
@@ -711,7 +742,11 @@ fn run_batch_forward_bytes<'py>(
     let (res, meta) = py
         .allow_threads(|| execute_batch_forward(&c, &batch_inputs, &weights, shots, n.as_ref(), seed))
         .map_err(to_py_err)?;
-    let mut flat_out = Vec::with_capacity(batch_size * c.observables.len() * 8);
+    let out_bytes = batch_size
+        .checked_mul(c.observables.len())
+        .and_then(|v| v.checked_mul(8))
+        .ok_or_else(|| PyValueError::new_err("output buffer size overflow"))?;
+    let mut flat_out = Vec::with_capacity(out_bytes);
     for row in &res {
         for v in row {
             flat_out.extend_from_slice(&v.to_le_bytes());
@@ -786,9 +821,18 @@ fn run_batch_vjp_bytes<'py>(
     let flat_x = decode_f64_le(inputs_bytes, "inputs_bytes")?;
     let weights = decode_f64_le(weights_bytes, "weights_bytes")?;
     let flat_go = decode_f64_le(grad_out_bytes, "grad_out_bytes")?;
+    if batch_size > 1_000_000 {
+        return Err(PyValueError::new_err("batch_size exceeds maximum limit (1_000_000)"));
+    }
     let n_in = circuit.inner.num_inputs;
     let n_obs = circuit.inner.observables.len();
-    if batch_size * n_in != flat_x.len() || batch_size * n_obs != flat_go.len() {
+    let expected_x = batch_size
+        .checked_mul(n_in)
+        .ok_or_else(|| PyValueError::new_err("batch_size * num_inputs overflow"))?;
+    let expected_go = batch_size
+        .checked_mul(n_obs)
+        .ok_or_else(|| PyValueError::new_err("batch_size * num_observables overflow"))?;
+    if expected_x != flat_x.len() || expected_go != flat_go.len() {
         return Err(PyValueError::new_err("Flat buffer shape mismatch in run_batch_vjp_bytes"));
     }
     let batch_inputs: Vec<Vec<f64>> = if n_in == 0 {
@@ -819,15 +863,22 @@ fn run_batch_vjp_bytes<'py>(
         })
         .map_err(to_py_err)?;
     let gw_bytes = PyBytes::new(py, &encode_f64_le(&gw));
-    let gx_bytes = gx.map(|rows| {
-        let mut flat = Vec::with_capacity(batch_size * n_in * 8);
-        for row in &rows {
-            for v in row {
-                flat.extend_from_slice(&v.to_le_bytes());
+    let gx_bytes = match gx {
+        Some(rows) => {
+            let cap = batch_size
+                .checked_mul(n_in)
+                .and_then(|v| v.checked_mul(8))
+                .ok_or_else(|| PyValueError::new_err("grad_x buffer size overflow"))?;
+            let mut flat = Vec::with_capacity(cap);
+            for row in &rows {
+                for v in row {
+                    flat.extend_from_slice(&v.to_le_bytes());
+                }
             }
+            Some(PyBytes::new(py, &flat))
         }
-        PyBytes::new(py, &flat)
-    });
+        None => None,
+    };
     Ok((gw_bytes, gx_bytes, PyExecutionMetadata { inner: meta }))
 }
 
@@ -916,8 +967,8 @@ fn aggregate_qsharp_shots(
     circuit: &PyCircuitSpec,
     member_indices: Vec<(usize, usize)>,
     shots_bits: Vec<Vec<u8>>,
-) -> Vec<(usize, f64)> {
-    aggregate_pauli_bitstrings(&circuit.inner, &member_indices, &shots_bits)
+) -> PyResult<Vec<(usize, f64)>> {
+    aggregate_pauli_bitstrings(&circuit.inner, &member_indices, &shots_bits).map_err(to_py_err)
 }
 
 #[pyfunction]
@@ -1084,10 +1135,13 @@ pub struct PyHnswIndex {
 impl PyHnswIndex {
     #[new]
     #[pyo3(signature = (dim, m=16, ef_construction=128, seed=42))]
-    fn new(dim: usize, m: usize, ef_construction: usize, seed: u64) -> Self {
-        Self {
-            inner: HnswIndex::new(dim, m, ef_construction, seed),
+    fn new(dim: usize, m: usize, ef_construction: usize, seed: u64) -> PyResult<Self> {
+        if dim == 0 {
+            return Err(PyValueError::new_err("HNSW dim must be >= 1"));
         }
+        Ok(Self {
+            inner: HnswIndex::new(dim, m, ef_construction, seed),
+        })
     }
 
     fn insert_batch_bytes(&mut self, vectors_bytes: &[u8], n_vecs: usize) -> PyResult<()> {
@@ -1105,7 +1159,8 @@ impl PyHnswIndex {
         ef_search: usize,
     ) -> PyResult<(Vec<u32>, Vec<f32>)> {
         let qs = decode_f32_le(queries_bytes, "queries_bytes")?;
-        Ok(py.allow_threads(|| self.inner.search_batch(&qs, n_queries, top_k, ef_search)))
+        py.allow_threads(|| self.inner.search_batch(&qs, n_queries, top_k, ef_search))
+            .map_err(to_py_err)
     }
 
     fn clear(&mut self) {
@@ -1268,7 +1323,13 @@ fn topk_cosine_bytes(
 ) -> PyResult<(Vec<u32>, Vec<f32>)> {
     let queries = decode_f32_le(queries_bytes, "queries_bytes")?;
     let keys = decode_f32_le(keys_bytes, "keys_bytes")?;
-    if queries.len() != n_queries * dim || keys.len() != n_keys * dim {
+    let exp_q = n_queries
+        .checked_mul(dim)
+        .ok_or_else(|| PyValueError::new_err("n_queries * dim overflow"))?;
+    let exp_k = n_keys
+        .checked_mul(dim)
+        .ok_or_else(|| PyValueError::new_err("n_keys * dim overflow"))?;
+    if queries.len() != exp_q || keys.len() != exp_k {
         return Err(PyValueError::new_err("Shape mismatch in topk_cosine_bytes"));
     }
     Ok(py.allow_threads(|| topk_cosine_f32(&queries, &keys, n_queries, n_keys, dim, top_k)))

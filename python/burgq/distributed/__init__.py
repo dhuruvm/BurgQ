@@ -106,9 +106,10 @@ def wrap_model_distributed(
     if s == "single" or cfg.world_size <= 1 or not (torch.distributed.is_available() and torch.distributed.is_initialized()):
         return model
     if s == "ddp":
+        is_cuda_model = any(p.is_cuda for p in model.parameters())
         return torch.nn.parallel.DistributedDataParallel(
             model,
-            device_ids=[cfg.local_rank] if torch.cuda.is_available() else None,
+            device_ids=[cfg.local_rank] if (torch.cuda.is_available() and is_cuda_model) else None,
         )
     if s == "fsdp2":
         from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
@@ -202,13 +203,23 @@ class AsyncCheckpointManager:
         return fut
 
     def flush(self) -> None:
-        for fut in self._pending:
-            fut.result()
+        pending = list(self._pending)
         self._pending.clear()
+        first_exc: BaseException | None = None
+        for fut in pending:
+            try:
+                fut.result()
+            except BaseException as exc:
+                if first_exc is None:
+                    first_exc = exc
+        if first_exc is not None:
+            raise first_exc
 
     def close(self) -> None:
-        self.flush()
-        self._pool.shutdown(wait=True)
+        try:
+            self.flush()
+        finally:
+            self._pool.shutdown(wait=True)
 
 
 __all__ = [

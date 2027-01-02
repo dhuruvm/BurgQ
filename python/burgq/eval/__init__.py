@@ -15,18 +15,24 @@ def evaluate_perplexity(
     model: nn.Module,
     loader: Any,
     *,
-    device: str | torch.device = "cpu",
+    device: str | torch.device | None = None,
     ignore_index: int = -100,
 ) -> dict[str, float]:
     """Compute exact token-weighted negative log-likelihood (NLL) and perplexity."""
     model.eval()
-    dev = torch.device(device)
+    if device is None:
+        params = list(model.parameters())
+        dev = params[0].device if params else torch.device("cpu")
+    else:
+        dev = torch.device(device)
     total_nll = 0.0
     total_toks = 0
     for batch in loader:
         input_ids, labels = batch[0].to(dev), batch[1].to(dev)
         out = model(input_ids)
         logits = out["logits"] if isinstance(out, dict) else out
+        if logits.shape[1] < 2:
+            continue
         shift_logits = logits[:, :-1, :].reshape(-1, logits.shape[-1]).float()
         shift_labels = labels[:, 1:].reshape(-1)
         valid = int((shift_labels != ignore_index).sum().item())
@@ -35,7 +41,9 @@ def evaluate_perplexity(
         loss_sum = F.cross_entropy(shift_logits, shift_labels, ignore_index=ignore_index, reduction="sum")
         total_nll += float(loss_sum.item())
         total_toks += valid
-    nll = total_nll / max(1, total_toks)
+    if total_toks == 0:
+        return {"nll": float("nan"), "perplexity": float("nan"), "tokens": 0.0}
+    nll = total_nll / total_toks
     ppl = math.exp(min(nll, 80.0))
     return {"nll": nll, "perplexity": ppl, "tokens": float(total_toks)}
 
@@ -67,7 +75,7 @@ def evaluate_lm_harness(model_path: str, tasks: list[str] | None = None) -> dict
         raise ImportError(
             "lm-eval benchmarks require 'lm-eval'. Install with: pip install 'burgq[eval]'"
         ) from exc
-    return lm_eval.simple_evaluate(model="hf", model_args=f"pretrained={model_path}", tasks=tasks or ["hellaswag"])
+    return lm_eval.simple_evaluate(model="hf", model_args={"pretrained": model_path}, tasks=tasks or ["hellaswag"])
 
 
 def compare_with_classical_baseline(

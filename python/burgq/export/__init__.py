@@ -1,22 +1,38 @@
-"""Zero-pickle universal export & interoperability suite (v3.0).
+"""Zero-pickle universal export & interoperability suite (`v3.1 LTS`).
 
-Upgrades over v2:
-- **Two-pass streaming disk GGUF v3 writer** with `os.fsync()` — never buffers full 4B/7B models in RAM.
+Hardening:
+- **Two-pass streaming disk GGUF v3 writer** with unique temp files, `os.fsync()`, row-alignment guards,
+  real mixed-precision `q4_k_m`/`q5_k_m` (`Q8_0` for embeddings/lm_head), and exact byte-length assertions.
 - Rust-accelerated GGML super-block encoders: **`f32`, `f16`, `q8_0`, `q6_k`, `q5_k_m`, `q4_k_m`**.
-- **`export_mmproj_gguf`** for multimodal vision projector (`Mirage` / `BurgQOmniVLM`) weights.
-- Memory-mapped, bounds-checked **`load_safetensors`** (prevents truncated-file crash or OOB read).
+- Honest **`export_mmproj_gguf`** (`burgq_mmproj` architecture; never pollutes `llama.cpp`'s `clip` loader).
+- Explicit rejection of hybrid `gdn2` layers in `export_llama_gguf` (never silently skips layers).
+- Bounds-checked, overlap-checked, 100 MiB header-capped **`load_safetensors`** with BF16->FP32 NumPy decoding.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import mmap
 import os
 import struct
+import tempfile
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+
+def _pkg_version() -> str:
+    try:
+        import burgq
+
+        return str(burgq.__version__)
+    except Exception:
+        return "3.1.0"
+
+
+_MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024  # 100 MiB cap
 
 # SafeTensors dtype <-> numpy dtype mapping
 _ST_TO_NP: dict[str, tuple[np.dtype[Any], int]] = {
@@ -75,7 +91,7 @@ def save_safetensors(
     *,
     metadata: dict[str, str] | None = None,
 ) -> Path:
-    """Write a Hugging Face SafeTensors v1 file atomically with `fsync` (zero pickle)."""
+    """Write a Hugging Face SafeTensors v1 file atomically with unique temp file & `fsync` (zero pickle)."""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     header: dict[str, Any] = {}
@@ -96,16 +112,27 @@ def save_safetensors(
     if pad:
         header_bytes += b" " * pad
 
-    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
-    with open(tmp_path, "wb") as f:
-        f.write(struct.pack("<Q", len(header_bytes)))
-        f.write(header_bytes)
-        for ch in chunks:
-            f.write(ch)
-        f.flush()
-        os.fsync(f.fileno())
-    tmp_path.replace(out_path)
-    return out_path
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=out_path.parent, prefix=f".{out_path.name}.", suffix=".tmp", delete=False
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write(struct.pack("<Q", len(header_bytes)))
+            f.write(header_bytes)
+            for ch in chunks:
+                f.write(ch)
+            f.flush()
+            os.fsync(f.fileno())
+        tmp_path.replace(out_path)
+        tmp_path = None
+        return out_path
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def load_safetensors(
@@ -114,36 +141,71 @@ def load_safetensors(
     as_torch: bool = False,
     device: str = "cpu",
 ) -> tuple[dict[str, Any], dict[str, str]]:
-    """Read a SafeTensors v1 file via `mmap` with strict bounds checks (zero pickle)."""
+    """Read a SafeTensors v1 file via `mmap` with strict header, shape, bounds & non-overlap validation."""
     p = Path(path)
     size = p.stat().st_size
     if size < 8:
         raise ValueError("Invalid SafeTensors file: shorter than 8 bytes.")
     with open(p, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
         (header_len,) = struct.unpack("<Q", mm[:8])
+        if header_len > _MAX_SAFETENSORS_HEADER_BYTES:
+            raise ValueError(
+                f"SafeTensors header length ({header_len} bytes) exceeds 100 MiB safety limit."
+            )
         data_start = 8 + header_len
         if data_start > size:
             raise ValueError("Invalid SafeTensors file: truncated header.")
         header = json.loads(bytes(mm[8:data_start]).decode("utf-8"))
-        metadata = dict(header.pop("__metadata__", {}))
+        if not isinstance(header, dict):
+            raise ValueError("Invalid SafeTensors file: header must be a JSON object.")
+        raw_meta = header.pop("__metadata__", {})
+        metadata = {str(k): str(v) for k, v in raw_meta.items()} if isinstance(raw_meta, dict) else {}
         payload_len = size - data_start
 
-        out: dict[str, Any] = {}
+        intervals: list[tuple[int, int, str]] = []
+        parsed_entries: list[tuple[str, str, list[int], int, int]] = []
         for name, entry in header.items():
-            st_dtype = entry["dtype"]
-            shape = [int(d) for d in entry["shape"]]
-            offsets = entry["data_offsets"]
-            if len(offsets) != 2:
+            if not isinstance(entry, dict):
+                raise ValueError(f"Malformed SafeTensors entry for '{name}'.")
+            st_dtype = entry.get("dtype")
+            raw_shape = entry.get("shape")
+            offsets = entry.get("data_offsets")
+            if not isinstance(raw_shape, list):
+                raise ValueError(f"Invalid shape metadata for tensor '{name}'.")
+            shape: list[int] = []
+            for d in raw_shape:
+                if isinstance(d, bool) or not isinstance(d, int) or d < 0:
+                    raise ValueError(f"Invalid negative/non-int dimension {d!r} for tensor '{name}'.")
+                shape.append(d)
+            if not isinstance(offsets, list) or len(offsets) != 2:
                 raise ValueError(f"Invalid data_offsets for tensor '{name}'.")
             start, end = int(offsets[0]), int(offsets[1])
             if start < 0 or end < start or end > payload_len:
-                raise ValueError(f"Out-of-bounds SafeTensors slice [{start}:{end}] for '{name}' (payload={payload_len}).")
+                raise ValueError(
+                    f"Out-of-bounds SafeTensors slice [{start}:{end}] for '{name}' (payload={payload_len})."
+                )
             if st_dtype not in _ST_TO_NP:
                 raise ValueError(f"Unsupported SafeTensors dtype '{st_dtype}' for tensor '{name}'.")
-            np_dtype, itemsize = _ST_TO_NP[st_dtype]
-            expected = int(np.prod(shape, dtype=np.int64)) * itemsize if shape else itemsize
+            _, itemsize = _ST_TO_NP[st_dtype]
+            expected = math.prod(shape) * itemsize
             if (end - start) != expected:
                 raise ValueError(f"Size mismatch for tensor '{name}': got {end - start}, expected {expected}.")
+            if end > start:
+                intervals.append((start, end, str(name)))
+            parsed_entries.append((str(name), str(st_dtype), shape, start, end))
+
+        intervals.sort(key=lambda t: t[0])
+        for i in range(1, len(intervals)):
+            prev_s, prev_e, prev_name = intervals[i - 1]
+            cur_s, _, cur_name = intervals[i]
+            if cur_s < prev_e:
+                raise ValueError(
+                    f"Overlapping SafeTensors data slices: '{prev_name}' [{prev_s}:{prev_e}] overlaps '{cur_name}'."
+                )
+
+        out: dict[str, Any] = {}
+        for name, st_dtype, shape, start, end in parsed_entries:
+            np_dtype, _ = _ST_TO_NP[st_dtype]
             raw_slice = mm[data_start + start : data_start + end]
             arr = np.frombuffer(raw_slice, dtype=np_dtype).reshape(shape).copy()
             if as_torch:
@@ -155,7 +217,11 @@ def load_safetensors(
                     t = torch.from_numpy(arr)
                 out[name] = t.to(device=device)
             else:
-                out[name] = arr
+                if st_dtype == "BF16":
+                    # Decode IEEE-754 bfloat16 bits cleanly into float32 for NumPy callers
+                    out[name] = (arr.astype(np.uint32) << 16).view(np.float32).reshape(shape)
+                else:
+                    out[name] = arr
     return out, metadata
 
 
@@ -164,35 +230,66 @@ def export_peft_adapter(
     output_dir: str | Path,
     *,
     base_model_name: str = "",
-    lora_r: int = 8,
-    lora_alpha: float = 16.0,
+    lora_r: int | None = None,
+    lora_alpha: float | None = None,
     target_modules: list[str] | str | None = None,
+    adapter_only: bool = False,
 ) -> Path:
     """Export trainable LoRA/DoRA/QuantumLoRA adapter tensors in PEFT-compatible layout."""
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    trainable = {
-        name: param.detach().cpu()
-        for name, param in model.named_parameters()
-        if param.requires_grad
-    }
+
+    detected_r: int | None = None
+    detected_alpha: float | None = None
+    detected_targets: list[str] = []
+    adapter_param_names: set[str] = set()
+    for mod_name, mod in model.named_modules():
+        if (hasattr(mod, "lora_a") and hasattr(mod, "lora_b")) or (
+            hasattr(mod, "lora_A") and hasattr(mod, "lora_B")
+        ):
+            if detected_r is None and hasattr(mod, "r"):
+                detected_r = int(mod.r)
+            if detected_alpha is None and hasattr(mod, "alpha"):
+                detected_alpha = float(mod.alpha)
+            leaf = mod_name.split(".")[-1]
+            if leaf and leaf not in detected_targets:
+                detected_targets.append(leaf)
+            for p_name, _ in mod.named_parameters(prefix=mod_name):
+                if any(tok in p_name for tok in ("lora_a", "lora_b", "lora_A", "lora_B", "dora_m", "magnitude")):
+                    adapter_param_names.add(p_name)
+
+    trainable: dict[str, Any] = {}
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if adapter_only and adapter_param_names and name not in adapter_param_names:
+            continue
+        trainable[name] = param.detach().cpu()
     if not trainable:
         raise ValueError("Model has no trainable adapter parameters to export.")
 
+    ver = _pkg_version()
     save_safetensors(
         out_dir / "adapter_model.safetensors",
         trainable,
-        metadata={"format": "burgq_peft_v3", "base_model": base_model_name},
+        metadata={"format": "burgq_peft_v3", "base_model": base_model_name, "burgq_version": ver},
+    )
+    eff_r = int(lora_r if lora_r is not None else (detected_r if detected_r is not None else 8))
+    eff_alpha = float(lora_alpha if lora_alpha is not None else (detected_alpha if detected_alpha is not None else 16.0))
+    eff_targets = (
+        target_modules
+        if isinstance(target_modules, list)
+        else ([target_modules] if target_modules else detected_targets)
     )
     peft_cfg = {
         "peft_type": "LORA",
         "task_type": "CAUSAL_LM",
         "base_model_name_or_path": base_model_name,
-        "r": int(lora_r),
-        "lora_alpha": float(lora_alpha),
-        "target_modules": target_modules if isinstance(target_modules, list) else ([target_modules] if target_modules else []),
+        "r": eff_r,
+        "lora_alpha": eff_alpha,
+        "target_modules": eff_targets,
         "bias": "none",
-        "burgq_adapter_version": "3.0.0",
+        "burgq_adapter_version": ver,
     }
     (out_dir / "adapter_config.json").write_text(json.dumps(peft_cfg, indent=2), encoding="utf-8")
 
@@ -226,18 +323,32 @@ def load_peft_adapter(
     tensors, meta = load_safetensors(d / "adapter_model.safetensors", as_torch=True)
     named = dict(model.named_parameters())
     loaded = 0
-    missing: list[str] = []
+    unexpected: list[str] = []
     with torch.no_grad():
         for k, v in tensors.items():
             if k in named:
+                if tuple(v.shape) != tuple(named[k].shape):
+                    raise ValueError(
+                        f"PEFT adapter tensor '{k}' shape mismatch: file has {tuple(v.shape)}, "
+                        f"model expects {tuple(named[k].shape)}."
+                    )
                 named[k].copy_(v.to(device=named[k].device, dtype=named[k].dtype))
                 loaded += 1
             else:
-                missing.append(k)
-    if strict and missing:
-        raise KeyError(f"Missing PEFT adapter keys in model: {missing}")
+                unexpected.append(k)
+    missing_trainable = [k for k, p in named.items() if p.requires_grad and k not in tensors]
+    if strict and (unexpected or missing_trainable):
+        raise KeyError(
+            f"PEFT adapter key mismatch: unexpected={unexpected}, missing_trainable={missing_trainable}"
+        )
     cfg = json.loads((d / "adapter_config.json").read_text(encoding="utf-8")) if (d / "adapter_config.json").is_file() else {}
-    return {"loaded_tensors": loaded, "missing": missing, "metadata": meta, "config": cfg}
+    return {
+        "loaded_tensors": loaded,
+        "missing": unexpected,
+        "missing_trainable": missing_trainable,
+        "metadata": meta,
+        "config": cfg,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -251,6 +362,8 @@ _GGUF_TYPE_FLOAT32 = 6
 _GGUF_TYPE_BOOL = 7
 _GGUF_TYPE_STRING = 8
 _GGUF_TYPE_ARRAY = 9
+_GGUF_TYPE_UINT64 = 10
+_GGUF_TYPE_INT64 = 11
 
 _GGML_TYPE_F32 = 0
 _GGML_TYPE_F16 = 1
@@ -294,45 +407,59 @@ def _gguf_array_f32(items: list[float]) -> bytes:
     return struct.pack("<IQ", _GGUF_TYPE_FLOAT32, len(arr)) + arr.tobytes()
 
 
-def _encode_ggml_tensor(arr: np.ndarray, q: str) -> tuple[bytes, int]:
+def _resolve_tensor_quant(name: str, shape: list[int], requested_q: str) -> str:
+    """Select exact per-tensor GGML quantization with row-alignment & mixed-precision rules."""
+    if len(shape) <= 1 or requested_q == "f32":
+        return "f32"
+    if requested_q == "f16":
+        return "f16"
+    numel = math.prod(shape)
+    row_dim = shape[-1] if shape else 0
+    # True mixed-precision for q4_k_m / q5_k_m: keep token embeddings & output head at Q8_0
+    eff = requested_q
+    if requested_q in ("q4_k_m", "q5_k_m") and name in ("token_embd.weight", "output.weight"):
+        eff = "q8_0"
+    if eff in ("q4_k", "q4_k_m", "q5_k", "q5_k_m", "q6_k"):
+        if numel >= 256 and row_dim > 0 and (row_dim % 256 == 0):
+            return eff
+        if numel >= 32 and row_dim > 0 and (row_dim % 32 == 0):
+            return "q8_0"
+        return "f16"
+    if eff == "q8_0":
+        if numel >= 32 and row_dim > 0 and (row_dim % 32 == 0):
+            return "q8_0"
+        return "f16"
+    raise ValueError(f"Unsupported quantization '{requested_q}'.")
+
+
+def _encode_ggml_tensor(arr: np.ndarray, eff_q: str) -> tuple[bytes, int]:
     """Encode tensor bytes using Rust `burgq._burgq_core.quantize_ggml_bytes`."""
     from burgq import _burgq_core
 
-    ggml_id, _, rust_name = _QUANT_TO_GGML[q]
+    _, _, rust_name = _QUANT_TO_GGML[eff_q]
     f32 = np.ascontiguousarray(arr, dtype="<f4")
-    if arr.ndim == 1 or q == "f32":
+    if eff_q == "f32":
         return f32.tobytes(), _GGML_TYPE_F32
-    if q == "f16":
-        return np.ascontiguousarray(f32, dtype="<f2").tobytes(), _GGML_TYPE_F16
-    min_elems = 256 if rust_name in ("Q4_K", "Q5_K", "Q6_K") else 32
-    if f32.size < min_elems:
+    if eff_q == "f16":
         return np.ascontiguousarray(f32, dtype="<f2").tobytes(), _GGML_TYPE_F16
     raw, actual_id = _burgq_core.quantize_ggml_bytes(f32.tobytes(), rust_name)
     return bytes(raw), int(actual_id)
 
 
-def _expected_ggml_nbytes(numel: int, q: str, ndim: int) -> tuple[int, int]:
-    if ndim == 1 or q == "f32":
+def _expected_ggml_nbytes(numel: int, eff_q: str) -> tuple[int, int]:
+    if eff_q == "f32":
         return numel * 4, _GGML_TYPE_F32
-    if q == "f16":
+    if eff_q == "f16":
         return numel * 2, _GGML_TYPE_F16
-    if q == "q8_0":
-        if numel < 32:
-            return numel * 2, _GGML_TYPE_F16
+    if eff_q == "q8_0":
         return ((numel + 31) // 32) * 34, _GGML_TYPE_Q8_0
-    if q in ("q4_k", "q4_k_m"):
-        if numel < 256:
-            return numel * 2, _GGML_TYPE_F16
+    if eff_q in ("q4_k", "q4_k_m"):
         return ((numel + 255) // 256) * 144, _GGML_TYPE_Q4_K
-    if q in ("q5_k", "q5_k_m"):
-        if numel < 256:
-            return numel * 2, _GGML_TYPE_F16
+    if eff_q in ("q5_k", "q5_k_m"):
         return ((numel + 255) // 256) * 176, _GGML_TYPE_Q5_K
-    if q == "q6_k":
-        if numel < 256:
-            return numel * 2, _GGML_TYPE_F16
+    if eff_q == "q6_k":
         return ((numel + 255) // 256) * 210, _GGML_TYPE_Q6_K
-    raise ValueError(f"Unsupported quantization '{q}'.")
+    raise ValueError(f"Unsupported quantization '{eff_q}'.")
 
 
 def _write_gguf_streaming(
@@ -341,70 +468,97 @@ def _write_gguf_streaming(
     tensor_items: list[tuple[str, Any]],
     q: str,
 ) -> Path:
-    """Two-pass streaming GGUF v3 disk writer with atomic rename + `os.fsync()`."""
+    """Two-pass streaming GGUF v3 disk writer with unique temp file, byte-length checks & `os.fsync()`."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
 
-    # Pass 1: compute tensor metadata & offsets without holding raw encoded tensors in RAM
-    entries: list[tuple[str, list[int], int, int]] = []
+    # Pass 1: compute tensor metadata, effective per-tensor quant, and 32-byte aligned offsets
+    entries: list[tuple[str, list[int], str, int, int, int]] = []
     offset = 0
     for name, arr_or_fn in tensor_items:
         arr = arr_or_fn() if callable(arr_or_fn) else arr_or_fn
         if hasattr(arr, "shape"):
             shape = [int(d) for d in arr.shape]
-            numel = int(np.prod(shape, dtype=np.int64)) if shape else 1
+            numel = math.prod(shape)
         else:
             np_a = np.asarray(arr, dtype=np.float32)
             shape = [int(d) for d in np_a.shape]
             numel = int(np_a.size)
-        nbytes, ggml_t = _expected_ggml_nbytes(numel, q, len(shape))
+        eff_q = _resolve_tensor_quant(name, shape, q)
+        nbytes, ggml_t = _expected_ggml_nbytes(numel, eff_q)
         pad = (32 - (offset % 32)) % 32
         offset += pad
-        entries.append((name, shape, ggml_t, offset))
+        entries.append((name, shape, eff_q, ggml_t, offset, nbytes))
         offset += nbytes
 
-    # Pass 2: write header and stream each encoded tensor directly to disk
-    with open(tmp_path, "wb") as f:
-        header_buf = bytearray()
-        header_buf.extend(_GGUF_MAGIC)
-        header_buf.extend(struct.pack("<IQQ", _GGUF_VERSION, len(entries), len(kvs)))
-        for k, ty, val_b in kvs:
-            header_buf.extend(_gguf_str(k))
-            header_buf.extend(struct.pack("<I", ty))
-            header_buf.extend(val_b)
-        for name, shape, ggml_t, off in entries:
-            header_buf.extend(_gguf_str(name))
-            header_buf.extend(struct.pack("<I", len(shape)))
-            for d in reversed(shape):
-                header_buf.extend(struct.pack("<Q", int(d)))
-            header_buf.extend(struct.pack("<IQ", ggml_t, off))
-        align_pad = (32 - (len(header_buf) % 32)) % 32
-        if align_pad:
-            header_buf.extend(b"\x00" * align_pad)
-        f.write(header_buf)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=out_path.parent, prefix=f".{out_path.name}.", suffix=".tmp", delete=False
+        ) as f:
+            tmp_path = Path(f.name)
+            header_buf = bytearray()
+            header_buf.extend(_GGUF_MAGIC)
+            header_buf.extend(struct.pack("<IQQ", _GGUF_VERSION, len(entries), len(kvs)))
+            for k, ty, val_b in kvs:
+                header_buf.extend(_gguf_str(k))
+                header_buf.extend(struct.pack("<I", ty))
+                header_buf.extend(val_b)
+            for name, shape, _eff_q, ggml_t, off, _nbytes in entries:
+                header_buf.extend(_gguf_str(name))
+                header_buf.extend(struct.pack("<I", len(shape)))
+                for d in reversed(shape):
+                    header_buf.extend(struct.pack("<Q", int(d)))
+                header_buf.extend(struct.pack("<IQ", ggml_t, off))
+            align_pad = (32 - (len(header_buf) % 32)) % 32
+            if align_pad:
+                header_buf.extend(b"\x00" * align_pad)
+            f.write(header_buf)
 
-        written = 0
-        for (name, arr_or_fn), (_, _, expected_ggml_t, expected_off) in zip(tensor_items, entries):
-            pad = expected_off - written
-            if pad > 0:
-                f.write(b"\x00" * pad)
-                written += pad
-            raw_t = arr_or_fn() if callable(arr_or_fn) else arr_or_fn
-            if hasattr(raw_t, "detach") and hasattr(raw_t, "cpu"):
-                np_arr = raw_t.detach().cpu().float().numpy()
-            else:
-                np_arr = np.asarray(raw_t, dtype=np.float32)
-            encoded, actual_ggml_t = _encode_ggml_tensor(np_arr, q)
-            if actual_ggml_t != expected_ggml_t:
-                raise RuntimeError(
-                    f"GGML encoder type mismatch for '{name}': expected {expected_ggml_t}, got {actual_ggml_t}."
-                )
-            f.write(encoded)
-            written += len(encoded)
-        f.flush()
-        os.fsync(f.fileno())
-    tmp_path.replace(out_path)
-    return out_path
+            written = 0
+            for (name, arr_or_fn), (_, _, eff_q, expected_ggml_t, expected_off, expected_nbytes) in zip(
+                tensor_items, entries
+            ):
+                pad = expected_off - written
+                if pad > 0:
+                    f.write(b"\x00" * pad)
+                    written += pad
+                raw_t = arr_or_fn() if callable(arr_or_fn) else arr_or_fn
+                if hasattr(raw_t, "detach") and hasattr(raw_t, "cpu"):
+                    np_arr = raw_t.detach().cpu().float().numpy()
+                else:
+                    np_arr = np.asarray(raw_t, dtype=np.float32)
+                encoded, actual_ggml_t = _encode_ggml_tensor(np_arr, eff_q)
+                if actual_ggml_t != expected_ggml_t:
+                    raise RuntimeError(
+                        f"GGML encoder type mismatch for '{name}': expected {expected_ggml_t}, got {actual_ggml_t}."
+                    )
+                if len(encoded) != expected_nbytes:
+                    raise RuntimeError(
+                        f"GGML encoded byte length mismatch for '{name}': expected {expected_nbytes}, got {len(encoded)}."
+                    )
+                f.write(encoded)
+                written += len(encoded)
+            f.flush()
+            os.fsync(f.fileno())
+        tmp_path.replace(out_path)
+        tmp_path = None
+        return out_path
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _pack_gguf_int(val: int) -> tuple[int, bytes]:
+    if 0 <= val <= 0xFFFF_FFFF:
+        return _GGUF_TYPE_UINT32, struct.pack("<I", val)
+    if -0x8000_0000 <= val < 0:
+        return _GGUF_TYPE_INT32, struct.pack("<i", val)
+    if val >= 0:
+        return _GGUF_TYPE_UINT64, struct.pack("<Q", val)
+    return _GGUF_TYPE_INT64, struct.pack("<q", val)
 
 
 def export_gguf(
@@ -425,13 +579,14 @@ def export_gguf(
         ("general.architecture", _GGUF_TYPE_STRING, _gguf_str(architecture)),
         ("general.file_type", _GGUF_TYPE_UINT32, struct.pack("<I", ftype)),
         ("general.quantization_version", _GGUF_TYPE_UINT32, struct.pack("<I", 2)),
-        ("burgq.version", _GGUF_TYPE_STRING, _gguf_str("3.0.0")),
+        ("burgq.version", _GGUF_TYPE_STRING, _gguf_str(_pkg_version())),
     ]
     for k, v in (metadata or {}).items():
         if isinstance(v, bool):
             kvs.append((str(k), _GGUF_TYPE_BOOL, struct.pack("<?", v)))
         elif isinstance(v, int):
-            kvs.append((str(k), _GGUF_TYPE_UINT32, struct.pack("<I", v)))
+            ty, raw = _pack_gguf_int(v)
+            kvs.append((str(k), ty, raw))
         elif isinstance(v, float):
             kvs.append((str(k), _GGUF_TYPE_FLOAT32, struct.pack("<f", v)))
         else:
@@ -448,7 +603,11 @@ def export_mmproj_gguf(
     quantization: str = "f16",
     model_name: str = "Burg Mantis Omni Vision Projector",
 ) -> Path:
-    """Export vision tower + projector (`Mirage` / `BurgQOmniVLM`) as a `clip` `mmproj` GGUF v3 file."""
+    """Export vision tower + projector (`Mirage` / `BurgQOmniVLM`) as a `burgq_mmproj` GGUF v3 file.
+
+    Uses the dedicated `burgq_mmproj` architecture namespace so standard `llama.cpp` / Ollama
+    CLIP auto-discovery never fails with `unknown projector type: pixel_unshuffle_mlp`.
+    """
     q = quantization.lower()
     if q not in _SUPPORTED_QUANTS:
         raise ValueError(f"Unsupported mmproj quantization '{quantization}'. Expected one of {_SUPPORTED_QUANTS}.")
@@ -456,12 +615,12 @@ def export_mmproj_gguf(
     return export_gguf(
         path,
         sd,
-        architecture="clip",
+        architecture="burgq_mmproj",
         quantization=q,
         metadata={
             "general.name": model_name,
-            "clip.has_vision_encoder": True,
-            "clip.projector_type": "pixel_unshuffle_mlp",
+            "burgq_mmproj.has_vision_encoder": True,
+            "burgq_mmproj.projector_type": "pixel_unshuffle_mlp",
         },
     )
 
@@ -482,13 +641,23 @@ def export_llama_gguf(
     quantization: str = "q4_k_m",
     model_name: str = "Burg Mantis",
 ) -> Path:
-    """Stream a `BurgQCausalLM` into an Ollama / `llama.cpp`-runnable GGUF v3 file."""
+    """Stream a pure-attention `BurgQCausalLM` into an Ollama / `llama.cpp`-runnable GGUF v3 file."""
     q = quantization.lower()
     if q not in _SUPPORTED_QUANTS:
         raise ValueError(f"Unsupported GGUF quantization '{quantization}'. Expected one of {_SUPPORTED_QUANTS}.")
 
     cfg = model.config
     sd = model.state_dict()
+    n_layers = int(cfg.num_hidden_layers)
+    # Explicitly reject hybrid GDN-2 / non-LLaMA architectures rather than silently skipping layers
+    non_llama = [i for i in range(n_layers) if f"layers.{i}.self_attn.q_proj.weight" not in sd]
+    if non_llama:
+        raise ValueError(
+            f"export_llama_gguf only supports pure full-attention LLaMA-compatible layers, but layers {non_llama} "
+            "lack `self_attn.q_proj.weight` (e.g., hybrid GDN-2 blocks). Use `export_gguf(..., architecture='burgq_lm')` "
+            "or `save_safetensors(...)` for hybrid GDN-2 models."
+        )
+
     n_heads = int(cfg.num_attention_heads)
     n_kv = int(cfg.num_key_value_heads)
     head_dim = int(cfg.hidden_size) // n_heads
@@ -499,11 +668,11 @@ def export_llama_gguf(
         ("general.name", _GGUF_TYPE_STRING, _gguf_str(model_name)),
         ("general.file_type", _GGUF_TYPE_UINT32, struct.pack("<I", ftype)),
         ("general.quantization_version", _GGUF_TYPE_UINT32, struct.pack("<I", 2)),
-        ("burgq.version", _GGUF_TYPE_STRING, _gguf_str("3.0.0")),
+        ("burgq.version", _GGUF_TYPE_STRING, _gguf_str(_pkg_version())),
         ("llama.vocab_size", _GGUF_TYPE_UINT32, struct.pack("<I", int(cfg.vocab_size))),
         ("llama.context_length", _GGUF_TYPE_UINT32, struct.pack("<I", int(cfg.max_position_embeddings))),
         ("llama.embedding_length", _GGUF_TYPE_UINT32, struct.pack("<I", int(cfg.hidden_size))),
-        ("llama.block_count", _GGUF_TYPE_UINT32, struct.pack("<I", int(cfg.num_hidden_layers))),
+        ("llama.block_count", _GGUF_TYPE_UINT32, struct.pack("<I", n_layers)),
         ("llama.feed_forward_length", _GGUF_TYPE_UINT32, struct.pack("<I", int(cfg.intermediate_size))),
         ("llama.attention.head_count", _GGUF_TYPE_UINT32, struct.pack("<I", n_heads)),
         ("llama.attention.head_count_kv", _GGUF_TYPE_UINT32, struct.pack("<I", n_kv)),
@@ -512,35 +681,45 @@ def export_llama_gguf(
         ("llama.rope.freq_base", _GGUF_TYPE_FLOAT32, struct.pack("<f", float(cfg.rope_theta))),
     ]
 
-    if tokenizer_json_path is not None and Path(tokenizer_json_path).is_file():
-        tok_data = json.loads(Path(tokenizer_json_path).read_text(encoding="utf-8"))
+    if tokenizer_json_path is not None:
+        tok_path = Path(tokenizer_json_path)
+        if not tok_path.is_file():
+            raise FileNotFoundError(f"Tokenizer JSON file not found: {tok_path}")
+        tok_data = json.loads(tok_path.read_text(encoding="utf-8"))
         vocab_size = int(cfg.vocab_size)
         tokens = [""] * vocab_size
-        for tok_str, tid in tok_data.get("model", {}).get("vocab", {}).items():
-            idx = int(tid)
-            if 0 <= idx < vocab_size:
-                tokens[idx] = str(tok_str)
+        raw_vocab = (tok_data.get("model") or {}).get("vocab") or {}
+        if isinstance(raw_vocab, dict):
+            for tok_str, tid in raw_vocab.items():
+                idx = int(tid)
+                if 0 <= idx < vocab_size:
+                    tokens[idx] = str(tok_str)
         special_ids: set[int] = set()
-        bos_id, eot_id, pad_id = 1, 4, 0
-        for added in tok_data.get("added_tokens", []):
+        bos_id, eot_id, pad_id = 1, 2, 0
+        for added in tok_data.get("added_tokens") or []:
+            if not isinstance(added, dict) or "id" not in added:
+                continue
             idx = int(added["id"])
-            content = str(added["content"])
+            content = str(added.get("content", ""))
             if 0 <= idx < vocab_size:
                 tokens[idx] = content
             if added.get("special"):
                 special_ids.add(idx)
-            if content == "<|bos|>":
+            if content in ("<|bos|>", "<s>", "<|begin_of_text|>"):
                 bos_id = idx
-            elif content == "<|im_end|>":
+            elif content in ("<|im_end|>", "<|eot_id|>", "<|endoftext|>", "</s>"):
                 eot_id = idx
-            elif content == "<|pad|>":
+            elif content in ("<|pad|>", "<pad>"):
                 pad_id = idx
+        bos_id = min(bos_id, max(0, vocab_size - 1))
+        eot_id = min(eot_id, max(0, vocab_size - 1))
+        pad_id = min(pad_id, max(0, vocab_size - 1))
         for i in range(vocab_size):
             if not tokens[i]:
                 tokens[i] = f"<|unk_{i}|>"
         token_types = [3 if i in special_ids else 1 for i in range(vocab_size)]
         scores = [0.0] * vocab_size
-        raw_merges = tok_data.get("model", {}).get("merges", [])
+        raw_merges = (tok_data.get("model") or {}).get("merges") or []
         merges = [f"{m[0]} {m[1]}" if isinstance(m, list) else str(m) for m in raw_merges]
         chat_tpl = (
             "{% for message in messages %}"
@@ -575,10 +754,8 @@ def export_llama_gguf(
         ("output_norm.weight", lambda: _np_f32("norm.weight")),
         ("output.weight", lambda: _np_f32("lm_head.weight" if "lm_head.weight" in sd else "embed_tokens.weight")),
     ]
-    for i in range(int(cfg.num_hidden_layers)):
+    for i in range(n_layers):
         p = f"layers.{i}"
-        if f"{p}.self_attn.q_proj.weight" not in sd:
-            continue
         items.extend([
             (f"blk.{i}.attn_norm.weight", lambda _p=p: _np_f32(f"{_p}.input_layernorm.weight")),
             (f"blk.{i}.attn_q.weight", lambda _p=p: _permute_rope_neox_to_llama(_np_f32(f"{_p}.self_attn.q_proj.weight"), n_heads)),
@@ -645,7 +822,7 @@ def export_model(
     fmt = format.strip().lower()
     out = Path(output_path)
     if fmt == "safetensors":
-        return save_safetensors(out, model.state_dict(), metadata={"burgq_version": "3.0.0"})
+        return save_safetensors(out, model.state_dict(), metadata={"burgq_version": _pkg_version()})
     if fmt == "peft":
         return export_peft_adapter(model, out)
     if fmt == "gguf" or fmt.startswith("gguf:"):

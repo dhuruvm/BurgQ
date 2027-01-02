@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from typing import Any
@@ -19,20 +20,34 @@ _QSHARP_INITIALIZED_THREAD: int | None = None
 _QSHARP_LIVE_REGISTERS: set[int] = set()
 
 
+def _is_valid_qsharp_module(mod: Any) -> bool:
+    """Verify the imported module is the real Microsoft Q# runtime, not an implicit namespace dir."""
+    if getattr(mod, "__file__", None) is None:
+        return False
+    return all(hasattr(mod, attr) for attr in ("TargetProfile", "init", "eval", "compile", "run"))
+
+
 def _import_qsharp() -> Any:
     try:
         from qdk import qsharp
 
-        return qsharp
+        if _is_valid_qsharp_module(qsharp):
+            return qsharp
     except ImportError:
         pass
     try:
         import qsharp
+
+        if _is_valid_qsharp_module(qsharp):
+            return qsharp
     except ImportError as exc:
         raise BackendUnavailableError(
-            "Microsoft 'qdk' / 'qsharp' package is not installed. Install with: pip install qsharp"
+            "Microsoft 'qdk' / 'qsharp' package is not installed. Install with: pip install \"burgq[qsharp]\""
         ) from exc
-    return qsharp
+    raise BackendUnavailableError(
+        "Imported 'qsharp' module is missing required Microsoft Q# runtime symbols (TargetProfile/init/eval/compile/run) "
+        "or resolved to a namespace directory. Install the official package with: pip install \"burgq[qsharp]\""
+    )
 
 
 def _ensure_qsharp_initialized(qsharp_mod: Any, target_profile: str = "unrestricted") -> None:
@@ -55,7 +70,10 @@ def _ensure_qsharp_initialized(qsharp_mod: Any, target_profile: str = "unrestric
 
 
 def _fmt_double(val: float) -> str:
-    return repr(float(val))
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"Non-finite Q# gate angle: {val}")
+    return repr(fval)
 
 
 def _fmt_list_int(vals: list[int]) -> str:
@@ -74,9 +92,12 @@ def _result_bit(val: Any) -> int:
     if s in ("One", "Result.One", "1", "True"):
         return 1
     try:
-        return int(val)
+        iv = int(val)
+        if iv in (0, 1):
+            return iv
     except Exception:
-        return 0
+        pass
+    raise BackendError(f"Unrecognized Q# measurement result value: {val!r}")
 
 
 def _state_dump_to_vector(dump: Any, num_qubits: int) -> np.ndarray:
@@ -218,6 +239,12 @@ class QSharpBackend(QuantumBackend):
         seed: int = 42,
     ) -> ExecutionResult:
         qsharp = _import_qsharp()
+        if circuit.num_qubits > self._caps.max_qubits:
+            raise BackendError(
+                f"QSharpBackend supports at most {self._caps.max_qubits} qubits, got {circuit.num_qubits}."
+            )
+        if shots is not None and int(shots) < 1:
+            raise ValueError(f"shots must be >= 1 when specified, got {shots}")
         t0 = time.perf_counter()
         n_obs = circuit.num_observables
         obs_dicts = circuit.observables_as_dicts()
@@ -242,11 +269,12 @@ class QSharpBackend(QuantumBackend):
                     # Only ONE register may be live at a time so DumpMachine() reflects exact dimension 2^n_q.
                     global _QSHARP_INITIALIZED_ROOT, _QSHARP_INITIALIZED_THREAD
                     if _QSHARP_LIVE_REGISTERS != {n_q}:
-                        root = str(find_qsharp_project_root())
-                        qsharp.init(project_root=root, target_profile=qsharp.TargetProfile.Unrestricted)
-                        _QSHARP_INITIALIZED_ROOT = f"{root}::unrestricted"
-                        _QSHARP_INITIALIZED_THREAD = threading.get_ident()
-                        _QSHARP_LIVE_REGISTERS.clear()
+                        if _QSHARP_LIVE_REGISTERS:
+                            root = str(find_qsharp_project_root())
+                            qsharp.init(project_root=root, target_profile=qsharp.TargetProfile.Unrestricted)
+                            _QSHARP_INITIALIZED_ROOT = f"{root}::unrestricted"
+                            _QSHARP_INITIALIZED_THREAD = threading.get_ident()
+                            _QSHARP_LIVE_REGISTERS.clear()
                         qsharp.eval(f"use qs = Qubit[{n_q}];")
                         _QSHARP_LIVE_REGISTERS.add(n_q)
                     qsharp.eval(
@@ -344,17 +372,19 @@ class QSharpBackend(QuantumBackend):
             with _QSHARP_LOCK:
                 global _QSHARP_INITIALIZED_ROOT
                 prev_root = _QSHARP_INITIALIZED_ROOT
-                qsharp.init(target_profile=profile)
-                _QSHARP_INITIALIZED_ROOT = None
-                _QSHARP_LIVE_REGISTERS.clear()
-                qsharp.eval(qsharp_source)
-                qir_obj = qsharp.compile("BurgQEntry()")
-                qir_str = str(qir_obj)
-                if prev_root is not None:
-                    try:
-                        _ensure_qsharp_initialized(qsharp, "unrestricted")
-                    except Exception:
-                        pass
-                return qir_str
+                try:
+                    qsharp.init(target_profile=profile)
+                    _QSHARP_INITIALIZED_ROOT = None
+                    _QSHARP_LIVE_REGISTERS.clear()
+                    qsharp.eval(qsharp_source)
+                    qir_obj = qsharp.compile("BurgQEntry()")
+                    return str(qir_obj)
+                finally:
+                    if prev_root is not None:
+                        try:
+                            _ensure_qsharp_initialized(qsharp, "unrestricted")
+                        except Exception:
+                            _QSHARP_INITIALIZED_ROOT = None
+                            _QSHARP_LIVE_REGISTERS.clear()
         except Exception as exc:
             raise CompilerError(f"QIR compilation failed for profile '{target_profile}': {exc}") from exc

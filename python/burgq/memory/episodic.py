@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import torch
@@ -123,6 +124,10 @@ class EpisodicContextStore:
         Performs similarity scoring and `topk` index selection on CPU so only the selected
         `(B, top_k, value_dim)` slices ever cross PCIe to the GPU (resolving F-15).
         """
+        if int(top_k) < 1:
+            raise ValueError(f"top_k must be >= 1, got {top_k}")
+        if not math.isfinite(temperature) or float(temperature) <= 0.0:
+            raise ValueError(f"temperature must be finite and > 0.0, got {temperature}")
         orig_device = queries.device
         orig_dtype = queries.dtype
         q_2d = queries.reshape(-1, self.key_dim)
@@ -226,7 +231,9 @@ class EpisodicContextStore:
         self.decay = float(state["decay"])
         self.count = int(state["count"])
         self.step = int(state["step"])
-        self.keys = state["keys"].clone()
-        self.values = state["values"].clone()
-        self.importance = state["importance"].clone()
-        self.timestamps = state["timestamps"].clone()
+        self.keys = state["keys"].detach().to(device="cpu", dtype=torch.float32).clone()
+        self.values = state["values"].detach().to(device="cpu", dtype=torch.float32).clone()
+        self.importance = state["importance"].detach().to(device="cpu", dtype=torch.float32).clone()
+        self.timestamps = state["timestamps"].detach().to(device="cpu", dtype=torch.float32).clone()
+        self._hnsw = None
+        self._hnsw_dirty = True

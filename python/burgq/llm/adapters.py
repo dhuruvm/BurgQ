@@ -84,7 +84,15 @@ class LoRALinear(nn.Module):
     def _base_weight(self, dtype: torch.dtype) -> torch.Tensor:
         if isinstance(self.base_layer, (Linear4Bit, Linear8Bit)):
             return self.base_layer.dequantize(dtype=dtype)
-        return self.base_layer.weight.to(dtype=dtype)  # type: ignore[union-attr]
+        w = self.base_layer.weight  # type: ignore[union-attr]
+        # Support bitsandbytes Linear4bit / Linear8bitLt packed weights cleanly
+        if hasattr(w, "quant_state") and w.quant_state is not None:
+            import bitsandbytes.functional as bnb_F  # type: ignore[import-not-found]
+
+            return bnb_F.dequantize_4bit(w.data, w.quant_state).to(dtype=dtype)
+        if hasattr(self.base_layer, "state") and hasattr(w, "SCB") and w.SCB is not None:
+            return (w.data.to(dtype=torch.float32) * (w.SCB.to(dtype=torch.float32).unsqueeze(1) / 127.0)).to(dtype=dtype)
+        return w.to(dtype=dtype)
 
     def _dora_row_norm_detached(self) -> torch.Tensor:
         """Compute `||W_0 + s * B @ A||_row` chunk-by-chunk with no autograd dense matrix (`BUG-11` fixed)."""
@@ -126,17 +134,18 @@ class LoRALinear(nn.Module):
     def merge_weights(self) -> nn.Linear:
         """Merge LoRA/DoRA adapter into a standalone dense `nn.Linear` for serving/export."""
         has_bias = getattr(self.base_layer, "bias", None) is not None
-        merged = nn.Linear(self.in_features, self.out_features, bias=has_bias)
         with torch.no_grad():
             w_base = self._base_weight(torch.float32)
-            delta = (self.lora_b.float() @ self.lora_a.float()) * self.scaling
+            dev = w_base.device
+            merged = nn.Linear(self.in_features, self.out_features, bias=has_bias, device=dev, dtype=torch.float32)
+            delta = (self.lora_b.to(device=dev, dtype=torch.float32) @ self.lora_a.to(device=dev, dtype=torch.float32)) * self.scaling
             w_eff = w_base + delta
             if self.use_dora and self.dora_m is not None:
                 col_norm = torch.linalg.vector_norm(w_eff, dim=1, keepdim=True).clamp(min=1e-6)
-                w_eff = (self.dora_m.float().unsqueeze(1) / col_norm) * w_eff
+                w_eff = (self.dora_m.to(device=dev, dtype=torch.float32).unsqueeze(1) / col_norm) * w_eff
             merged.weight.copy_(w_eff)
             if has_bias and merged.bias is not None:
-                merged.bias.copy_(self.base_layer.bias.float())  # type: ignore[union-attr]
+                merged.bias.copy_(self.base_layer.bias.to(device=dev, dtype=torch.float32))  # type: ignore[union-attr]
         return merged
 
 

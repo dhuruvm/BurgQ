@@ -66,7 +66,17 @@ if _HAS_TRITON:
 
 def triton_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """Fused RMSNorm using Triton on CUDA (inference/no-grad) or exact PyTorch autograd fallback."""
-    if has_real_triton() and x.is_cuda and (not x.requires_grad) and (not weight.requires_grad):
+    needs_grad = torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad)
+    if (
+        has_real_triton()
+        and x.is_cuda
+        and weight.device == x.device
+        and x.numel() > 0
+        and x.ndim >= 1
+        and weight.ndim == 1
+        and weight.shape[0] == x.shape[-1]
+        and not needs_grad
+    ):
         orig_shape = x.shape
         n_cols = orig_shape[-1]
         block = triton.next_power_of_2(n_cols)
@@ -84,7 +94,15 @@ def triton_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> 
 
 def triton_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     """Fused SwiGLU `silu(gate) * up` using Triton on CUDA or exact PyTorch fallback."""
-    if has_real_triton() and gate.is_cuda and (not gate.requires_grad) and (not up.requires_grad):
+    needs_grad = torch.is_grad_enabled() and (gate.requires_grad or up.requires_grad)
+    if (
+        has_real_triton()
+        and gate.is_cuda
+        and up.device == gate.device
+        and gate.shape == up.shape
+        and gate.numel() > 0
+        and not needs_grad
+    ):
         g = gate.contiguous()
         u = up.contiguous()
         y = torch.empty_like(g)

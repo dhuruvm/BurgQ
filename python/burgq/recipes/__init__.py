@@ -15,26 +15,26 @@ class AdapterRecipe(BaseModel):
     model_config = ConfigDict(extra="forbid")
     mode: Literal["qlora_quantum", "lora", "dora", "rslora", "full"] = "qlora_quantum"
     target_modules: str = r".*(q_proj|v_proj)$"
-    r: int = 8
-    lora_alpha: float = 16.0
-    quantum_qubits: int = 4
-    quantum_layers: int = 1
+    r: int = Field(default=8, gt=0)
+    lora_alpha: float = Field(default=16.0, gt=0.0)
+    quantum_qubits: int = Field(default=4, gt=0)
+    quantum_layers: int = Field(default=1, gt=0)
     quantum_backend: str = "torch_simulator"
 
 
 class ModelRecipe(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name_or_path: str = "burgq_tiny_lm"
-    hidden_size: int = 64
-    intermediate_size: int = 128
-    num_hidden_layers: int = 2
-    num_attention_heads: int = 4
-    num_key_value_heads: int = 2
-    max_seq_length: int = 256
+    hidden_size: int = Field(default=64, gt=0)
+    intermediate_size: int = Field(default=128, gt=0)
+    num_hidden_layers: int = Field(default=2, gt=0)
+    num_attention_heads: int = Field(default=4, gt=0)
+    num_key_value_heads: int = Field(default=2, gt=0)
+    max_seq_length: int = Field(default=256, gt=1)
     layer_types: str = "full"
     load_in_4bit: bool = False
     load_in_8bit: bool = False
-    qubits: int = 4
+    qubits: int = Field(default=4, gt=0)
     adapter: AdapterRecipe = Field(default_factory=AdapterRecipe)
 
 
@@ -48,15 +48,15 @@ class DataRecipe(BaseModel):
     chosen_field: str = "chosen"
     rejected_field: str = "rejected"
     desirable_field: str = "desirable"
-    max_samples: int = 0
+    max_samples: int = Field(default=0, ge=0)
 
 
 class TrainRecipe(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    epochs: int = 3
-    batch_size: int = 16
-    grad_accum_steps: int = 1
-    learning_rate: float = 1e-3
+    epochs: int = Field(default=3, gt=0)
+    batch_size: int = Field(default=16, gt=0)
+    grad_accum_steps: int = Field(default=1, gt=0)
+    learning_rate: float = Field(default=1e-3, gt=0.0)
     optimizer: str = "adamw"
     amp_dtype: str | None = None
     lr_scheduler: str | None = None
@@ -102,6 +102,8 @@ def _apply_override(data: dict[str, Any], expr: str) -> None:
         raise ValueError(f"Invalid override '{expr}'. Expected dotted key=value.")
     key_path, raw_val = expr.split("=", 1)
     parts = [p.strip() for p in key_path.strip().split(".") if p.strip()]
+    if not parts:
+        raise ValueError(f"Invalid override '{expr}': empty key path.")
     cur: dict[str, Any] = data
     for p in parts[:-1]:
         if p not in cur or not isinstance(cur[p], dict):
@@ -165,22 +167,32 @@ def _load_records(data_cfg: DataRecipe) -> list[dict[str, Any]]:
 def _build_lm_and_adapter(cfg: RecipeConfig, vocab_size: int) -> Any:
     from burgq.llm import BurgQLMConfig, FastQuantumModel
 
-    lm_cfg = BurgQLMConfig(
-        vocab_size=vocab_size,
-        hidden_size=cfg.model.hidden_size,
-        intermediate_size=cfg.model.intermediate_size,
-        num_hidden_layers=cfg.model.num_hidden_layers,
-        num_attention_heads=cfg.model.num_attention_heads,
-        num_key_value_heads=cfg.model.num_key_value_heads,
-        max_position_embeddings=cfg.model.max_seq_length,
-        layer_types=cfg.model.layer_types,
-    )
-    model = FastQuantumModel.from_config(
-        lm_cfg,
-        load_in_4bit=cfg.model.load_in_4bit,
-        load_in_8bit=cfg.model.load_in_8bit,
-        device=cfg.train.device,
-    )
+    pretrained_path = Path(cfg.model.name_or_path)
+    if cfg.model.name_or_path != "burgq_tiny_lm" and pretrained_path.exists():
+        model, _ = FastQuantumModel.from_pretrained(
+            pretrained_path,
+            max_seq_length=cfg.model.max_seq_length,
+            load_in_4bit=cfg.model.load_in_4bit,
+            load_in_8bit=cfg.model.load_in_8bit,
+            device=cfg.train.device,
+        )
+    else:
+        lm_cfg = BurgQLMConfig(
+            vocab_size=vocab_size,
+            hidden_size=cfg.model.hidden_size,
+            intermediate_size=cfg.model.intermediate_size,
+            num_hidden_layers=cfg.model.num_hidden_layers,
+            num_attention_heads=cfg.model.num_attention_heads,
+            num_key_value_heads=cfg.model.num_key_value_heads,
+            max_position_embeddings=cfg.model.max_seq_length,
+            layer_types=cfg.model.layer_types,
+        )
+        model = FastQuantumModel.from_config(
+            lm_cfg,
+            load_in_4bit=cfg.model.load_in_4bit,
+            load_in_8bit=cfg.model.load_in_8bit,
+            device=cfg.train.device,
+        )
     if cfg.model.adapter.mode != "full":
         model = FastQuantumModel.get_peft_model(
             model,
@@ -202,7 +214,16 @@ def run_recipe(
     overrides: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Execute a declarative YAML recipe and return structured evaluation metrics."""
-    cfg = load_recipe(recipe_or_path, overrides=overrides) if not isinstance(recipe_or_path, RecipeConfig) else recipe_or_path
+    if isinstance(recipe_or_path, RecipeConfig):
+        if overrides:
+            raw = recipe_or_path.model_dump()
+            for ov in overrides:
+                _apply_override(raw, ov)
+            cfg = RecipeConfig.model_validate(raw)
+        else:
+            cfg = recipe_or_path
+    else:
+        cfg = load_recipe(recipe_or_path, overrides=overrides)
 
     if cfg.recipe == "hybrid_qnn":
         import burgq as bq

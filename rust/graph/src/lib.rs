@@ -193,15 +193,17 @@ impl HybridGraph {
                     out_features,
                     bias,
                 } => {
-                    classical_params += in_features * out_features + if *bias { *out_features } else { 0 };
+                    let w = in_features.saturating_mul(*out_features);
+                    let b = if *bias { *out_features } else { 0 };
+                    classical_params = classical_params.saturating_add(w.saturating_add(b));
                     classical_nodes += 1;
                 }
                 NodeKind::ClassicalCustom { num_params, .. } => {
-                    classical_params += *num_params;
+                    classical_params = classical_params.saturating_add(*num_params);
                     classical_nodes += 1;
                 }
                 NodeKind::QuantumKernel { num_weights, .. } => {
-                    quantum_params += *num_weights;
+                    quantum_params = quantum_params.saturating_add(*num_weights);
                     quantum_nodes += 1;
                 }
                 _ => {}
@@ -210,7 +212,7 @@ impl HybridGraph {
         ParameterSummary {
             classical_params,
             quantum_params,
-            total_params: classical_params + quantum_params,
+            total_params: classical_params.saturating_add(quantum_params),
             quantum_nodes,
             classical_nodes,
         }

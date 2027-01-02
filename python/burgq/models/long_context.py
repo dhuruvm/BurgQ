@@ -161,6 +161,7 @@ class LongContextQuantumTransformer(nn.Module):
                         n_heads=n_heads,
                         qubits=qubits,
                         n_layers=q_layers,
+                        causal=(task == "causal_lm"),
                         segment_quantum=True,
                         dropout=dropout,
                         backend=backend,
@@ -255,45 +256,48 @@ class LongContextQuantumTransformer(nn.Module):
 
         if use_chunkwise and seg_len > 1:
             # Exact WY representation for S_t = alpha * S_{t-1} + beta_t * (v_t - alpha * S_{t-1} k_t) k_t^T
-            # Define cumulative decay weights: d_t = alpha^{t+1} (for initial state),
-            # and strictly lower matrix G[t, j] = beta_t * alpha^{t - j} * (k_t . k_j) for j < t.
-            idx = torch.arange(seg_len, device=tok_in.device, dtype=tok_in.dtype)
+            # Execute triangular solve strictly in fp32 for rock-solid AMP (fp16/bf16) stability.
+            orig_dtype = tok_in.dtype
+            kf = k_seq.float()
+            vf = v_seq.float()
+            bf = beta_seq.float()
+            ff = forget.float()
+            sf = delta_state.float()
+            idx = torch.arange(seg_len, device=tok_in.device, dtype=torch.float32)
             diff = idx.unsqueeze(1) - idx.unsqueeze(0)  # (w, w)
             strictly_lower = diff > 0
             lower_eq = diff >= 0
 
             alpha_pow = torch.where(
                 lower_eq,
-                forget.pow(diff.clamp(min=0)),
+                ff.pow(diff.clamp(min=0)),
                 torch.zeros_like(diff),
-            )  # (w, w), lower-triangular including diag
+            )
             strict_alpha = torch.where(
                 strictly_lower,
-                forget.pow(diff.clamp(min=0)),
+                ff.pow(diff.clamp(min=0)),
                 torch.zeros_like(diff),
-            )  # (w, w), strictly lower
+            )
 
-            # Base prediction from chunk-start state: (B, w, D)
-            d_init = forget.pow(idx + 1.0).view(1, seg_len, 1)  # (1, w, 1)
-            k_init = torch.bmm(k_seq, delta_state.transpose(1, 2))  # (B, w, D) = (S_0 k_t)^T
-            rhs = beta_seq * (v_seq - d_init * k_init)  # (B, w, D)
+            d_init = ff.pow(idx + 1.0).view(1, seg_len, 1)
+            k_init = torch.bmm(kf, sf.transpose(1, 2))
+            rhs = bf * (vf - d_init * k_init)
 
-            # Solve (I + M) U = rhs where M[t, j] = beta_t * alpha^{t-j} * (k_t . k_j) for j < t
-            kk = torch.bmm(k_seq, k_seq.transpose(1, 2))  # (B, w, w)
-            m_mat = beta_seq * strict_alpha.unsqueeze(0) * kk  # (B, w, w)
-            eye = torch.eye(seg_len, device=tok_in.device, dtype=tok_in.dtype).unsqueeze(0)
-            u_seq = torch.linalg.solve_triangular(eye + m_mat, rhs, upper=False, unitriangular=True)  # (B, w, D)
+            kk = torch.bmm(kf, kf.transpose(1, 2))
+            m_mat = bf * strict_alpha.unsqueeze(0) * kk
+            eye = torch.eye(seg_len, device=tok_in.device, dtype=torch.float32).unsqueeze(0)
+            u_seq = torch.linalg.solve_triangular(eye + m_mat, rhs, upper=False, unitriangular=True)
 
-            # Chunk-end state: S_w = alpha^w * S_0 + sum_{j=0}^{w-1} alpha^{w-1-j} * u_j k_j^T
-            tail_decay = forget.pow((seg_len - 1.0) - idx).view(1, seg_len, 1)  # (1, w, 1)
-            s_new = forget.pow(float(seg_len)) * delta_state + torch.bmm(
-                (u_seq * tail_decay).transpose(1, 2), k_seq
+            tail_decay = ff.pow((seg_len - 1.0) - idx).view(1, seg_len, 1)
+            s_new = (ff.pow(float(seg_len)) * sf + torch.bmm((u_seq * tail_decay).transpose(1, 2), kf)).to(
+                dtype=orig_dtype
             )
             if return_reads and q_seq is not None:
-                qk = torch.bmm(q_seq, k_seq.transpose(1, 2))  # (B, w, w)
-                causal_w = alpha_pow.unsqueeze(0) * qk  # (B, w, w)
-                reads_init = d_init * torch.bmm(q_seq, delta_state.transpose(1, 2))
-                reads = reads_init + torch.bmm(causal_w, u_seq)
+                qf = q_seq.float()
+                qk = torch.bmm(qf, kf.transpose(1, 2))
+                causal_w = alpha_pow.unsqueeze(0) * qk
+                reads_init = d_init * torch.bmm(qf, sf.transpose(1, 2))
+                reads = (reads_init + torch.bmm(causal_w, u_seq)).to(dtype=orig_dtype)
                 return s_new, reads
             return s_new, None
 
@@ -304,7 +308,7 @@ class LongContextQuantumTransformer(nn.Module):
             vt = v_seq[:, t, :]  # (B, D)
             bt = beta_seq[:, t, :]  # (B, 1)
             pred_v = torch.bmm(s, kt.unsqueeze(-1)).squeeze(-1)  # (B, D)
-            err = vt - pred_v
+            err = vt - forget * pred_v
             s = forget * s + torch.bmm((bt * err).unsqueeze(-1), kt.unsqueeze(1))
             if reads_list is not None and q_seq is not None:
                 reads_list.append(torch.bmm(s, q_seq[:, t, :].unsqueeze(-1)).squeeze(-1))
@@ -388,9 +392,6 @@ class LongContextQuantumTransformer(nn.Module):
             delta_state, delta_reads = self._update_delta_memory(
                 delta_state, prev_tok, tok_in, return_reads=(self.task == "causal_lm")
             )
-            if lm_chunks is not None and delta_reads is not None:
-                h_lm = self.delta_norm(tok_seg + delta_reads)
-                lm_chunks.append(self.lm_head(h_lm) if self.lm_head is not None else h_lm)
 
             p_raw = _multiscale_pos_features(start, seg_len, self.d_model, tok_seg.device, tok_seg.dtype)
             p_emb = self.pos_proj(p_raw).expand(bsz, -1, -1)
@@ -407,6 +408,9 @@ class LongContextQuantumTransformer(nn.Module):
             # Decouple additive position bias from streamed content values
             val_seg = tok_seg + (out_seg - seg)
             last_val = val_seg
+            if lm_chunks is not None and delta_reads is not None:
+                h_lm = self.delta_norm(val_seg + delta_reads)
+                lm_chunks.append(self.lm_head(h_lm) if self.lm_head is not None else h_lm)
 
             t_idx = torch.arange(start, start + seg_len, device=tok_seg.device, dtype=tok_seg.dtype).view(
                 1, seg_len, 1

@@ -140,6 +140,10 @@ class HybridQuantumTransformer(nn.Module):
 
     def forward(self, x: torch.Tensor, attn_mask: torch.Tensor | None = None) -> torch.Tensor:
         seq_len = x.shape[1]
+        if seq_len > self.pos_embed.shape[1]:
+            raise ValueError(
+                f"Input seq_len ({seq_len}) exceeds HybridQuantumTransformer max_seq_len ({self.pos_embed.shape[1]})"
+            )
         h = self.token_embed(x) + self.pos_embed[:, :seq_len, :]
         h = self.drop(h)
         if self.feature_transform is not None:

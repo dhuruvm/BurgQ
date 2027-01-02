@@ -6,14 +6,18 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   build-wheels:
     name: Build abi3 Wheel (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -46,6 +50,13 @@ jobs:
           python-version: "3.11"
 
       - uses: dtolnay/rust-toolchain@1.85.0
+        with:
+          targets: ${{ matrix.target == 'x86_64-apple-darwin' && 'x86_64-apple-darwin' || '' }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.label }}
 
       - name: Build abi3-py311 wheel with maturin
         uses: PyO3/maturin-action@v1
@@ -64,6 +75,9 @@ jobs:
   build-sdist:
     name: Build Source Distribution (sdist)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: PyO3/maturin-action@v1
@@ -76,11 +90,78 @@ jobs:
           name: dist-sdist
           path: dist/*.tar.gz
 
+  bare-wheel-smoke:
+    name: Bare Torch-Free Wheel Smoke (${{ matrix.label }})
+    needs: [build-wheels]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-latest
+            artifact: dist-linux-x86_64
+          - label: windows-x86_64
+            os: windows-latest
+            artifact: dist-windows-x86_64
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download built wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist
+
+      - name: Install wheel in bare Torch-free venv and verify CLI + layout
+        shell: bash
+        run: |
+          WHEEL_PATH=$(python -c 'import glob, os; print(os.path.abspath(glob.glob("dist/*.whl")[0]))')
+          python -c '
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              names = zf.namelist()
+              bad = [n for n in names if n.startswith("qsharp/")]
+              assert not bad, f"Wheel pollutes top-level qsharp/: {bad}"
+              assert "burgq/_qsharp/qsharp.json" in names, "Missing burgq/_qsharp/qsharp.json"
+          ' "$WHEEL_PATH"
+          SMOKE_DIR=$(python -c 'import tempfile; print(tempfile.mkdtemp(prefix="burgq_rel_smoke_"))')
+          cd "$SMOKE_DIR"
+          python -m venv venv
+          if [ -f "venv/Scripts/python.exe" ]; then
+            VPY="venv/Scripts/python.exe"
+            VCLI="venv/Scripts/burgq.exe"
+          else
+            VPY="venv/bin/python"
+            VCLI="venv/bin/burgq"
+          fi
+          "$VPY" -m pip install --upgrade pip
+          "$VPY" -m pip install "$WHEEL_PATH"
+          "$VCLI" --version
+          "$VCLI" --ascii --no-color info
+          "$VCLI" --ascii --no-color doctor
+          "$VCLI" --ascii --no-color memory
+          "$VCLI" --ascii --no-color simulate --backend mps_simulator --pretty
+          "$VCLI" --ascii --no-color circuit
+          "$VCLI" --ascii --no-color jobs --limit 5
+          "$VCLI" export --format mlir --output "$SMOKE_DIR/out.mlir"
+          test -s "$SMOKE_DIR/out.mlir"
+
   verify-and-release:
     name: Verify Twine, Attest & Create GitHub Release
-    needs: [build-wheels, build-sdist]
+    needs: [build-wheels, build-sdist, bare-wheel-smoke]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download all distributions
         uses: actions/download-artifact@v4
@@ -96,10 +177,15 @@ jobs:
           sha256sum *.whl *.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Attest build provenance (SLSA)
+      - name: Attest wheel build provenance (SLSA)
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: "dist/*.whl"
+
+      - name: Attest sdist build provenance (SLSA)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/*.tar.gz"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -112,9 +198,12 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI (OIDC Trusted Publishing)
-    needs: [build-wheels, build-sdist, verify-and-release]
+    needs: [build-wheels, build-sdist, bare-wheel-smoke, verify-and-release]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      id-token: write
     environment:
       name: pypi
       url: https://pypi.org/p/burgq

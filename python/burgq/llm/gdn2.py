@@ -103,22 +103,26 @@ class GatedDeltaNet2Block(nn.Module):
         y = y_init + torch.matmul(decay_le * qk, u_seq)
         return y.to(dtype=orig_dtype), s_end.to(dtype=orig_dtype)
 
-    def forward(
+    def _forward_segment(
         self,
         x: torch.Tensor,
-        *,
         state_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         bsz, seq_len, _ = x.shape
+        conv_buf_len = self.conv_kernel - 1
         qkv = torch.cat([self.q_proj(x), self.k_proj(x), self.v_proj(x)], dim=-1)  # (B, T, 3D)
         if state_cache is not None:
             conv_buf, delta_s = state_cache
         else:
-            conv_buf = torch.zeros(bsz, self.conv_kernel - 1, self.hidden_size * 3, device=x.device, dtype=x.dtype)
+            conv_buf = torch.zeros(bsz, conv_buf_len, self.hidden_size * 3, device=x.device, dtype=x.dtype)
             delta_s = torch.zeros(bsz, self.num_heads, self.head_dim, self.head_dim, device=x.device, dtype=x.dtype)
 
-        padded = torch.cat([conv_buf, qkv], dim=1)
-        new_conv_buf = padded[:, -(self.conv_kernel - 1) :, :].contiguous()
+        padded = torch.cat([conv_buf, qkv], dim=1) if conv_buf_len > 0 else qkv
+        new_conv_buf = (
+            padded[:, -conv_buf_len:, :].contiguous()
+            if conv_buf_len > 0
+            else padded[:, :0, :].contiguous()
+        )
         conv_out = F.silu(self.short_conv(padded.transpose(1, 2)).transpose(1, 2))
         q_raw, k_raw, v_raw = conv_out.chunk(3, dim=-1)
 
@@ -129,8 +133,8 @@ class GatedDeltaNet2Block(nn.Module):
         beta = torch.sigmoid(self.b_proj(x)).transpose(1, 2)   # (B, H, T)
 
         if seq_len == 1:
-            # Fast O(1) decode step
-            af = alpha[:, :, 0:1].unsqueeze(-1).float()
+            # Fast O(1) decode step with identical alpha clamp as `_chunk_wy_scan`
+            af = alpha[:, :, 0:1].unsqueeze(-1).float().clamp(1e-4, 1.0 - 1e-5)
             bf = beta[:, :, 0:1].unsqueeze(-1).float()
             kt = k[:, :, 0, :].float()
             vt = v[:, :, 0, :].float()
@@ -160,6 +164,44 @@ class GatedDeltaNet2Block(nn.Module):
         y_norm = self.out_norm(yt).transpose(1, 2).contiguous().view(bsz, seq_len, self.hidden_size)
         gated = y_norm * F.silu(self.g_proj(x))
         return self.o_proj(gated), (new_conv_buf, new_s)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        state_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
+        doc_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        if doc_ids is None or state_cache is not None or x.shape[1] <= 1:
+            return self._forward_segment(x, state_cache=state_cache)
+        # Check whether any sample actually packs multiple documents
+        has_boundary = bool((doc_ids[:, 1:] != doc_ids[:, :-1]).any().item())
+        if not has_boundary:
+            return self._forward_segment(x, state_cache=None)
+        # Process each sample's contiguous document spans with clean zero-reset state per document
+        bsz, seq_len, _ = x.shape
+        out_rows: list[torch.Tensor] = []
+        last_conv_bufs: list[torch.Tensor] = []
+        last_states: list[torch.Tensor] = []
+        for b in range(bsz):
+            drow = doc_ids[b]
+            changes = (drow[1:] != drow[:-1]).nonzero(as_tuple=False).squeeze(-1).tolist()
+            if isinstance(changes, int):
+                changes = [changes]
+            bounds = [0] + [int(c) + 1 for c in changes] + [seq_len]
+            seg_outs: list[torch.Tensor] = []
+            seg_state: tuple[torch.Tensor, torch.Tensor] | None = None
+            for s, e in zip(bounds[:-1], bounds[1:]):
+                y_seg, seg_state = self._forward_segment(x[b : b + 1, s:e, :], state_cache=None)
+                seg_outs.append(y_seg)
+            out_rows.append(torch.cat(seg_outs, dim=1))
+            assert seg_state is not None
+            last_conv_bufs.append(seg_state[0])
+            last_states.append(seg_state[1])
+        return (
+            torch.cat(out_rows, dim=0),
+            (torch.cat(last_conv_bufs, dim=0), torch.cat(last_states, dim=0)),
+        )
 
 
 __all__ = ["GatedDeltaNet2Block"]

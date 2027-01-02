@@ -154,7 +154,11 @@ class QuantumMultiHeadAttention(nn.Module):
         scores = torch.matmul(q_feat, k_feat.transpose(-2, -1)) / math.sqrt(self.qubits)
         if attn_mask is not None:
             scores = scores.masked_fill(attn_mask == 0, float("-inf"))
-        weights = F.softmax(scores, dim=-1)
+            all_masked = (attn_mask == 0).all(dim=-1, keepdim=True)
+            scores = scores.masked_fill(all_masked, 0.0)
+            weights = F.softmax(scores, dim=-1).masked_fill(all_masked, 0.0)
+        else:
+            weights = F.softmax(scores, dim=-1)
         weights = self.drop(weights)
         ctx = torch.matmul(weights, v).permute(0, 2, 1, 3).contiguous().view(bsz, seq_len, self.d_model)
         return self.out_proj(ctx)
@@ -259,11 +263,20 @@ class QuantumLinearAttention(nn.Module):
         v = self.v_proj(x)
 
         if self.segment_quantum:
-            summary = x.mean(dim=1)  # (B, D)
-            q_in = torch.tanh(self.ctx_down(summary)) * math.pi
-            q_ctx = self.quantum(q_in)  # (B, M)
-            mod = (1.0 + 0.5 * torch.tanh(self.ctx_gate(q_ctx))).unsqueeze(1)  # (B, 1, D)
-            q = q * mod
+            if self.causal:
+                # Strictly causal prefix mean avoids future-token leakage in causal mode!
+                counts = torch.arange(1, seq_len + 1, device=x.device, dtype=x.dtype).view(1, seq_len, 1)
+                prefix_mean = torch.cumsum(x, dim=1) / counts
+                q_in = torch.tanh(self.ctx_down(prefix_mean)) * math.pi
+                q_ctx = self.quantum(q_in)  # (B, T, M)
+                mod = 1.0 + 0.5 * torch.tanh(self.ctx_gate(q_ctx))
+                q = q * mod
+            else:
+                summary = x.mean(dim=1)  # (B, D)
+                q_in = torch.tanh(self.ctx_down(summary)) * math.pi
+                q_ctx = self.quantum(q_in)  # (B, M)
+                mod = (1.0 + 0.5 * torch.tanh(self.ctx_gate(q_ctx))).unsqueeze(1)  # (B, 1, D)
+                q = q * mod
         else:
             q_in = torch.tanh(self.ctx_down(x)) * math.pi
             q_ctx = self.quantum(q_in)  # (B, T, M)

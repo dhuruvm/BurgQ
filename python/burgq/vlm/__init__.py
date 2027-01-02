@@ -201,6 +201,9 @@ class BurgQOmniVLM(nn.Module):
                     if take > 0:
                         merged[b, pos[:take]] = vis_embeds[b, :take]
                 txt_embeds = merged
+                if labels is not None:
+                    labels = labels.clone()
+                    labels[input_ids == self.image_pad_token_id] = -100
             else:
                 txt_embeds = torch.cat([vis_embeds, txt_embeds], dim=1)
                 if labels is not None:
@@ -209,6 +212,49 @@ class BurgQOmniVLM(nn.Module):
                     )
                     labels = torch.cat([vis_ignore, labels], dim=1)
         return self.llm(inputs_embeds=txt_embeds, labels=labels)
+
+    @torch.no_grad()
+    def generate(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        pixel_values: torch.Tensor | None = None,
+        max_new_tokens: int = 32,
+        temperature: float = 0.8,
+        top_k: int = 0,
+        eos_token_id: int | None = None,
+    ) -> torch.Tensor:
+        """Multimodal autoregressive generation fusing visual prefix tokens with `self.llm`."""
+        if pixel_values is None:
+            return self.llm.generate(
+                input_ids,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_k=top_k,
+                eos_token_id=eos_token_id,
+            )
+        was_training = self.training
+        self.eval()
+        try:
+            generated = input_ids.clone()
+            for _ in range(max(0, int(max_new_tokens))):
+                out = self.forward(generated, pixel_values=pixel_values)
+                logits = out["logits"][:, -1, :].float()
+                if temperature <= 0.0:
+                    next_tok = logits.argmax(dim=-1, keepdim=True)
+                else:
+                    scaled = logits / float(temperature)
+                    if top_k > 0 and top_k < scaled.shape[-1]:
+                        v, _ = torch.topk(scaled, top_k)
+                        scaled = scaled.masked_fill(scaled < v[:, -1:], float("-inf"))
+                    probs = torch.softmax(scaled, dim=-1)
+                    next_tok = torch.multinomial(probs, num_samples=1)
+                generated = torch.cat([generated, next_tok], dim=1)
+                if eos_token_id is not None and bool((next_tok == eos_token_id).all()):
+                    break
+            return generated
+        finally:
+            self.train(was_training)
 
 
 __all__ = [

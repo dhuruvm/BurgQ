@@ -944,7 +944,7 @@ pub struct StateVectorF32 {
 
 impl StateVectorF32 {
     pub fn zero(num_qubits: usize) -> Result<Self, BurgQCoreError> {
-        if num_qubits == 0 || num_qubits > MAX_SIMULATOR_QUBITS {
+        if num_qubits == 0 || num_qubits > 28 {
             return Err(BurgQCoreError::InvalidQubitCount(num_qubits));
         }
         let mut data = vec![num_complex::Complex32::new(0.0, 0.0); 1usize << num_qubits];

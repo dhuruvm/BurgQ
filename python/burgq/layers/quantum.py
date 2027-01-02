@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import threading
+import weakref
 from typing import Any
 
 import torch
@@ -14,17 +16,19 @@ from burgq.compiler import CompiledCircuitArtifact, build_circuit_spec, compile_
 from burgq.errors import IncompatibleGradientError
 from burgq.layers.encodings import AngleEncoding, AngleScaling
 
-_LAYER_REGISTRY: dict[int, QuantumLayer] = {}
+_LAYER_REGISTRY: weakref.WeakValueDictionary[int, QuantumLayer] = weakref.WeakValueDictionary()
+_LAYER_REGISTRY_LOCK = threading.Lock()
 _LAYER_ID_COUNTER = 0
 _CUSTOM_OP_REGISTERED = False
 
 
 def _register_layer_handle(layer: QuantumLayer) -> int:
     global _LAYER_ID_COUNTER
-    _LAYER_ID_COUNTER += 1
-    hid = _LAYER_ID_COUNTER
-    _LAYER_REGISTRY[hid] = layer
-    return hid
+    with _LAYER_REGISTRY_LOCK:
+        _LAYER_ID_COUNTER += 1
+        hid = _LAYER_ID_COUNTER
+        _LAYER_REGISTRY[hid] = layer
+        return hid
 
 
 def _exec_forward_numpy_or_backend(
@@ -36,6 +40,15 @@ def _exec_forward_numpy_or_backend(
     """Run forward pass using zero-`.tolist()` Rust bytes fast-path when possible."""
     bsz = int(x_cpu.shape[0])
     n_obs = layer_ref.out_features
+    if bsz == 0:
+        return (
+            torch.empty((0, n_obs), dtype=torch.float64),
+            0,
+            0,
+            0,
+            int(layer_ref.circuit.depth),
+            int(layer_ref.circuit.two_qubit_gates),
+        )
     chunk_size = layer_ref.micro_batch_size or max(1, bsz)
 
     # Zero-`.tolist()` flat bytes path for RustSimulatorBackend / NoisySimulatorBackend (unmitigated)
@@ -114,12 +127,26 @@ def _exec_vjp_numpy_or_backend(
     bsz = int(x_cpu.shape[0])
     n_w = layer_ref.num_weights
     n_x = layer_ref.num_inputs
+    if bsz == 0:
+        grad_x_empty = torch.empty((0, n_x), dtype=torch.float64) if compute_input_grad else None
+        return torch.zeros(n_w, dtype=torch.float64), grad_x_empty, 0, 0, 0
     chunk_size = layer_ref.micro_batch_size or max(1, bsz)
 
     from burgq.backends.simulator import NoisySimulatorBackend, RustSimulatorBackend
 
     if layer_ref.mitigator is None and isinstance(layer_ref.backend, (RustSimulatorBackend, NoisySimulatorBackend)):
         noise = layer_ref.backend.noise_config if isinstance(layer_ref.backend, NoisySimulatorBackend) else None
+        eff_shots = (
+            layer_ref.shots
+            if isinstance(layer_ref.backend, RustSimulatorBackend)
+            else (
+                layer_ref.backend.default_shots
+                if layer_ref.shots is None
+                and isinstance(layer_ref.backend, NoisySimulatorBackend)
+                and layer_ref._explicit_shots_unset
+                else layer_ref.shots
+            )
+        )
         resolved = layer_ref.gradient_method
         w_bytes = w_cpu.numpy().tobytes()
         grad_w_acc = torch.zeros(n_w, dtype=torch.float64)
@@ -140,7 +167,7 @@ def _exec_vjp_numpy_or_backend(
                 go_bytes,
                 method=resolved,
                 compute_input_grad=compute_input_grad,
-                shots=layer_ref.shots,
+                shots=eff_shots,
                 noise=noise,
                 seed=seed + start,
                 epsilon=layer_ref.fd_epsilon,
@@ -327,7 +354,7 @@ class _QuantumAutogradFunction(torch.autograd.Function):
             layer_ref, x_cpu, w_cpu, go_cpu, compute_input_grad, ctx.seed
         )
         layer_ref.execution_tracker.record_backward(circuits=bwd_circs, shots=tot_shots, time_us=t_us)
-        grad_w = grad_w_cpu.to(dtype=layer_ref.weights.dtype, device=ctx.orig_device)
+        grad_w = grad_w_cpu.to(dtype=layer_ref.weights.dtype, device=layer_ref.weights.device)
         grad_x = grad_x_cpu.to(dtype=ctx.orig_dtype, device=ctx.orig_device) if (compute_input_grad and grad_x_cpu is not None) else None
         return grad_x, grad_w, None
 
@@ -370,13 +397,23 @@ class QuantumLayer(nn.Module):
         super().__init__()
         self.num_qubits = int(qubits)
         self.n_layers = int(n_layers)
-        self.shots = shots
+        if shots is not None and int(shots) < 1:
+            raise ValueError(f"shots must be >= 1 when specified, got {shots}")
+        if not math.isfinite(fd_epsilon) or float(fd_epsilon) <= 0.0:
+            raise ValueError(f"fd_epsilon must be finite and > 0, got {fd_epsilon}")
+        if not math.isfinite(spsa_perturbation) or float(spsa_perturbation) <= 0.0:
+            raise ValueError(f"spsa_perturbation must be finite and > 0, got {spsa_perturbation}")
+        if int(spsa_samples) < 1:
+            raise ValueError(f"spsa_samples must be >= 1, got {spsa_samples}")
+        if micro_batch_size is not None and int(micro_batch_size) < 1:
+            raise ValueError(f"micro_batch_size must be >= 1 when specified, got {micro_batch_size}")
+        self.shots = int(shots) if shots is not None else None
         self.fd_epsilon = float(fd_epsilon)
         self.spsa_perturbation = float(spsa_perturbation)
         self.spsa_samples = int(spsa_samples)
         self.auto_project_inputs = bool(auto_project_inputs)
         self.init_strategy = str(init_strategy).lower()
-        self.micro_batch_size = micro_batch_size
+        self.micro_batch_size = int(micro_batch_size) if micro_batch_size is not None else None
         self.mitigator = mitigator
         self._last_x_angles: torch.Tensor | None = None
         self._base_seed = int(seed)
@@ -411,7 +448,9 @@ class QuantumLayer(nn.Module):
 
         # Compile and validate compatibility before training begins
         has_noise = self.backend.capabilities.is_noisy_simulator
-        supports_torch_ag = bool(getattr(self.backend, "supports_torch_autograd", False))
+        supports_torch_ag = bool(
+            self.mitigator is None and getattr(self.backend, "supports_torch_autograd", False)
+        )
         try:
             self.compiled_artifact: CompiledCircuitArtifact = compile_circuit(
                 spec,
@@ -557,7 +596,11 @@ class QuantumLayer(nn.Module):
         if self.input_freq is not None:
             x_angles = x_angles * self.input_freq.to(dtype=x_angles.dtype, device=x_angles.device)
 
-        if self.gradient_method == "backprop" and getattr(self.backend, "supports_torch_autograd", False):
+        if (
+            self.gradient_method == "backprop"
+            and self.mitigator is None
+            and getattr(self.backend, "supports_torch_autograd", False)
+        ):
             # Native GPU / MPS / CPU differentiable execution — zero `.cpu()` / `.tolist()` copies,
             # supports `create_graph=True` and `torch.compile(fullgraph=True)`!
             y_flat = self.backend.forward_tensor(

@@ -10,6 +10,7 @@ and **CPUs** without requiring quantum hardware — with:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import math
 import time
 from typing import Any
@@ -18,6 +19,18 @@ import torch
 
 from burgq import _burgq_core
 from burgq.backends.base import BackendCapabilities, ExecutionResult, QuantumBackend, VJPResult
+from burgq.backends.simulator import RustMPSBackend
+
+_MAX_MASK_CACHE = 128
+
+
+def _observable_l1_bounds(obs_dicts: list[dict[str, Any]], device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """Compute per-observable Hamiltonian L1 norm bound sum(|c_i|) for shot-noise scaling."""
+    bounds = [
+        max(1e-12, sum(abs(float(t["coeff"])) for t in obs["terms"]))
+        for obs in obs_dicts
+    ]
+    return torch.tensor(bounds, dtype=dtype, device=device)
 
 
 def resolve_torch_device(device: str | torch.device | None = "auto") -> torch.device:
@@ -306,7 +319,7 @@ class TorchStatevectorBackend(QuantumBackend):
         self._name = name
         self.device = resolve_torch_device(device)
         self.precision = precision
-        self._mask_cache: dict[tuple[Any, ...], list[list[tuple[float, torch.Tensor, torch.Tensor]]]] = {}
+        self._mask_cache: OrderedDict[tuple[Any, ...], list[list[tuple[float, torch.Tensor, torch.Tensor]]]] = OrderedDict()
         self._caps = BackendCapabilities(
             name=name,
             provider="burgq_torch",
@@ -343,9 +356,14 @@ class TorchStatevectorBackend(QuantumBackend):
             c_dtype,
             str(device),
         )
-        if key not in self._mask_cache:
-            self._mask_cache[key] = _build_pauli_masks(obs_dicts, n_q, c_dtype, device)
-        return self._mask_cache[key]
+        if key in self._mask_cache:
+            self._mask_cache.move_to_end(key)
+            return self._mask_cache[key]
+        masks = _build_pauli_masks(obs_dicts, n_q, c_dtype, device)
+        self._mask_cache[key] = masks
+        while len(self._mask_cache) > _MAX_MASK_CACHE:
+            self._mask_cache.popitem(last=False)
+        return masks
 
     def forward_tensor(
         self,
@@ -361,9 +379,15 @@ class TorchStatevectorBackend(QuantumBackend):
         device = x_2d.device
         real_dtype, c_dtype = _complex_dtype(self.precision, device)
         n_q = circuit.num_qubits if num_qubits is None else num_qubits
+        if n_q < 1 or n_q > self._caps.max_qubits:
+            raise ValueError(
+                f"TorchStatevectorBackend supports 1..={self._caps.max_qubits} qubits, got {n_q}"
+            )
         gate_list = circuit.gates_as_dicts() if gates is None else gates
         obs_list = circuit.observables_as_dicts() if obs_dicts is None else obs_dicts
         bsz = x_2d.shape[0]
+        if bsz == 0:
+            return torch.zeros((0, len(obs_list)), dtype=x_2d.dtype, device=device)
         dim = 1 << n_q
 
         # Initialize |0...0> cleanly with 100% out-of-place functional ops (Dynamo / vmap safe)
@@ -398,16 +422,35 @@ class TorchStatevectorBackend(QuantumBackend):
         shots: int | None = None,
         seed: int = 42,
     ) -> ExecutionResult:
+        if shots is not None and int(shots) < 1:
+            raise ValueError(f"shots must be >= 1 when specified, got {shots}")
+        if not batch_inputs:
+            return ExecutionResult(
+                expectations=[],
+                forward_circuits=0,
+                backward_circuits=0,
+                total_shots=0,
+                circuit_depth=circuit.depth,
+                two_qubit_gates=circuit.two_qubit_gates,
+                execution_time_us=0,
+                backend_name=self._name,
+                is_hardware=False,
+                noise_active=False,
+                qwc_groups=max(1, len(circuit.qwc_groups())),
+            )
         t0 = time.perf_counter()
         real_dtype, _ = _complex_dtype(self.precision, self.device)
         with torch.no_grad():
             x_t = torch.tensor(batch_inputs, dtype=real_dtype, device=self.device)
             w_t = torch.tensor(weights, dtype=real_dtype, device=self.device)
             out = self.forward_tensor(circuit, x_t, w_t)
-            if shots is not None:
+            if shots is not None and out.shape[1] > 0:
                 gen = torch.Generator(device=self.device).manual_seed(int(seed))
-                std = torch.sqrt((1.0 - out.clamp(-1.0, 1.0).pow(2)).clamp(min=0.0) / max(1, int(shots)))
-                out = (out + torch.randn(out.shape, generator=gen, device=self.device, dtype=out.dtype) * std).clamp(-1.0, 1.0)
+                bounds = _observable_l1_bounds(circuit.observables_as_dicts(), self.device, out.dtype).unsqueeze(0)
+                clamped = torch.maximum(torch.minimum(out, bounds), -bounds)
+                std = torch.sqrt((bounds.pow(2) - clamped.pow(2)).clamp(min=0.0) / max(1, int(shots)))
+                noisy = clamped + torch.randn(out.shape, generator=gen, device=self.device, dtype=out.dtype) * std
+                out = torch.maximum(torch.minimum(noisy, bounds), -bounds)
             exps = out.detach().cpu().double().tolist()
         elapsed_us = int((time.perf_counter() - t0) * 1_000_000)
         return ExecutionResult(
@@ -496,7 +539,7 @@ class TorchNoisyBackend(QuantumBackend):
         self.phase_damping = float(phase_damping)
         self.amplitude_damping = float(amplitude_damping)
         self.readout_error = float(readout_error)
-        self._mask_cache: dict[tuple[Any, ...], list[list[tuple[float, torch.Tensor, torch.Tensor]]]] = {}
+        self._mask_cache: OrderedDict[tuple[Any, ...], list[list[tuple[float, torch.Tensor, torch.Tensor]]]] = OrderedDict()
         self._caps = BackendCapabilities(
             name=name,
             provider="burgq_torch_kraus",
@@ -649,9 +692,15 @@ class TorchNoisyBackend(QuantumBackend):
         device = x_2d.device
         real_dtype, c_dtype = _complex_dtype(self.precision, device)
         n_q = circuit.num_qubits if num_qubits is None else num_qubits
+        if n_q < 1 or n_q > self._caps.max_qubits:
+            raise ValueError(
+                f"TorchNoisyBackend supports 1..={self._caps.max_qubits} qubits, got {n_q}"
+            )
         gate_list = circuit.gates_as_dicts() if gates is None else gates
         obs_list = circuit.observables_as_dicts() if obs_dicts is None else obs_dicts
         bsz = x_2d.shape[0]
+        if bsz == 0:
+            return torch.zeros((0, len(obs_list)), dtype=x_2d.dtype, device=device)
         dim = 1 << n_q
         rho0 = torch.nn.functional.one_hot(
             torch.zeros((), dtype=torch.long, device=device), num_classes=dim * dim
@@ -675,8 +724,12 @@ class TorchNoisyBackend(QuantumBackend):
             c_dtype,
             str(device),
         )
-        if mkey not in self._mask_cache:
+        if mkey in self._mask_cache:
+            self._mask_cache.move_to_end(mkey)
+        else:
             self._mask_cache[mkey] = _build_pauli_masks(obs_list, n_q, c_dtype, device)
+            while len(self._mask_cache) > _MAX_MASK_CACHE:
+                self._mask_cache.popitem(last=False)
         masks = self._mask_cache[mkey]
         idx = torch.arange(dim, device=device)
         cols = []
@@ -689,6 +742,8 @@ class TorchNoisyBackend(QuantumBackend):
                 atten = (1.0 - 2.0 * self.readout_error) ** len(term["ops"])
                 acc = acc + coeff * atten * val
             cols.append(acc)
+        if not cols:
+            return torch.zeros((bsz, 0), dtype=x_2d.dtype, device=device)
         return torch.stack(cols, dim=1).to(dtype=x_2d.dtype)
 
     def execute_batch_forward(
@@ -699,16 +754,35 @@ class TorchNoisyBackend(QuantumBackend):
         shots: int | None = None,
         seed: int = 42,
     ) -> ExecutionResult:
+        if shots is not None and int(shots) < 1:
+            raise ValueError(f"shots must be >= 1 when specified, got {shots}")
+        if not batch_inputs:
+            return ExecutionResult(
+                expectations=[],
+                forward_circuits=0,
+                backward_circuits=0,
+                total_shots=0,
+                circuit_depth=circuit.depth,
+                two_qubit_gates=circuit.two_qubit_gates,
+                execution_time_us=0,
+                backend_name=self._name,
+                is_hardware=False,
+                noise_active=True,
+                qwc_groups=max(1, len(circuit.qwc_groups())),
+            )
         t0 = time.perf_counter()
         real_dtype, _ = _complex_dtype(self.precision, self.device)
         with torch.no_grad():
             x_t = torch.tensor(batch_inputs, dtype=real_dtype, device=self.device)
             w_t = torch.tensor(weights, dtype=real_dtype, device=self.device)
             out = self.forward_tensor(circuit, x_t, w_t)
-            if shots is not None:
+            if shots is not None and out.shape[1] > 0:
                 gen = torch.Generator(device=self.device).manual_seed(int(seed))
-                std = torch.sqrt((1.0 - out.clamp(-1.0, 1.0).pow(2)).clamp(min=0.0) / max(1, int(shots)))
-                out = (out + torch.randn(out.shape, generator=gen, device=self.device, dtype=out.dtype) * std).clamp(-1.0, 1.0)
+                bounds = _observable_l1_bounds(circuit.observables_as_dicts(), self.device, out.dtype).unsqueeze(0)
+                clamped = torch.maximum(torch.minimum(out, bounds), -bounds)
+                std = torch.sqrt((bounds.pow(2) - clamped.pow(2)).clamp(min=0.0) / max(1, int(shots)))
+                noisy = clamped + torch.randn(out.shape, generator=gen, device=self.device, dtype=out.dtype) * std
+                out = torch.maximum(torch.minimum(noisy, bounds), -bounds)
         return ExecutionResult(
             expectations=out.cpu().double().tolist(),
             forward_circuits=len(batch_inputs) * max(1, len(circuit.qwc_groups())),
@@ -723,77 +797,13 @@ class TorchNoisyBackend(QuantumBackend):
             qwc_groups=max(1, len(circuit.qwc_groups())),
         )
 
-
-class RustMPSBackend(QuantumBackend):
-    """High-scale pure-Rust Matrix Product State backend (`50–128+` qubits on CPU)."""
-
-    def __init__(
-        self,
-        *,
-        max_bond_dim: int = 32,
-        cutoff: float = 1e-10,
-        name: str = "mps_simulator",
-    ) -> None:
-        self._name = name
-        self.max_bond_dim = int(max_bond_dim)
-        self.cutoff = float(cutoff)
-        info = _burgq_core.rust_core_info()
-        self._caps = BackendCapabilities(
-            name=name,
-            provider="burgq_rust_mps",
-            max_qubits=int(info.get("max_mps_qubits", 128)),
-            supports_statevector=False,
-            supports_shots=False,
-            supports_noise=False,
-            supports_adjoint=False,
-            supports_parameter_shift=True,
-            supports_spsa=True,
-            is_hardware=False,
-            is_noisy_simulator=False,
-            target_profile=f"rust_mps_chi{self.max_bond_dim}",
-        )
-
-    @property
-    def name(self) -> str:
-        return self._name
-
-    @property
-    def capabilities(self) -> BackendCapabilities:
-        return self._caps
-
-    def execute_batch_forward(
-        self,
-        circuit: _burgq_core.CircuitSpec,
-        batch_inputs: list[list[float]],
-        weights: list[float],
-        shots: int | None = None,
-        seed: int = 42,
-    ) -> ExecutionResult:
-        del shots, seed
-        exps, meta = _burgq_core.run_mps_forward(
-            circuit, batch_inputs, weights, max_bond_dim=self.max_bond_dim, cutoff=self.cutoff
-        )
-        return ExecutionResult(
-            expectations=exps,
-            forward_circuits=meta.forward_circuits,
-            backward_circuits=meta.backward_circuits,
-            total_shots=0,
-            circuit_depth=meta.circuit_depth,
-            two_qubit_gates=meta.two_qubit_gates,
-            execution_time_us=meta.execution_time_us,
-            backend_name=self._name,
-            is_hardware=False,
-            noise_active=False,
-            qwc_groups=meta.qwc_groups,
-        )
-
     def execute_batch_vjp(
         self,
         circuit: _burgq_core.CircuitSpec,
         batch_inputs: list[list[float]],
         weights: list[float],
         grad_outputs: list[list[float]],
-        method: str = "parameter_shift",
+        method: str = "backprop",
         compute_input_grad: bool = True,
         shots: int | None = None,
         seed: int = 42,
@@ -801,23 +811,43 @@ class RustMPSBackend(QuantumBackend):
         perturbation: float = 0.05,
         spsa_samples: int = 4,
     ) -> VJPResult:
-        del method, shots, epsilon, perturbation, spsa_samples
-        gw, gx, meta = _burgq_core.run_mps_vjp(
-            circuit,
-            batch_inputs,
-            weights,
-            grad_outputs,
-            compute_input_grad=compute_input_grad,
-            max_bond_dim=self.max_bond_dim,
-            cutoff=self.cutoff,
-            seed=int(seed),
+        if shots is not None or method.lower() not in ("auto", "backprop"):
+            return super().execute_batch_vjp(
+                circuit, batch_inputs, weights, grad_outputs,
+                method="parameter_shift" if method.lower() == "auto" else method,
+                compute_input_grad=compute_input_grad, shots=shots, seed=seed,
+                epsilon=epsilon, perturbation=perturbation, spsa_samples=spsa_samples,
+            )
+        t0 = time.perf_counter()
+        if not batch_inputs:
+            return VJPResult(
+                grad_weights=[0.0] * circuit.num_weights,
+                grad_inputs=[] if compute_input_grad else None,
+                backward_circuits=0,
+                total_shots=0,
+                execution_time_us=0,
+                backend_name=self._name,
+            )
+        real_dtype, _ = _complex_dtype(self.precision, self.device)
+        x_t = torch.tensor(batch_inputs, dtype=real_dtype, device=self.device, requires_grad=compute_input_grad)
+        w_t = torch.tensor(weights, dtype=real_dtype, device=self.device, requires_grad=True)
+        go_t = torch.tensor(grad_outputs, dtype=real_dtype, device=self.device)
+        out = self.forward_tensor(circuit, x_t, w_t)
+        loss = (out * go_t).sum()
+        inputs_req: list[torch.Tensor] = [w_t] + ([x_t] if compute_input_grad else [])
+        grads = torch.autograd.grad(loss, inputs_req, allow_unused=True)
+        gw = grads[0].detach().cpu().double().tolist() if grads[0] is not None else [0.0] * circuit.num_weights
+        gx = (
+            grads[1].detach().cpu().double().tolist()
+            if compute_input_grad and len(grads) > 1 and grads[1] is not None
+            else ([[0.0] * circuit.num_inputs for _ in batch_inputs] if compute_input_grad else None)
         )
         return VJPResult(
             grad_weights=gw,
             grad_inputs=gx,
-            backward_circuits=meta.backward_circuits,
+            backward_circuits=len(batch_inputs),
             total_shots=0,
-            execution_time_us=meta.execution_time_us,
+            execution_time_us=int((time.perf_counter() - t0) * 1_000_000),
             backend_name=self._name,
         )
 
@@ -835,6 +865,8 @@ class TorchMPSBackend(QuantumBackend):
         precision: str = "fp64",
         name: str = "torch_mps",
     ) -> None:
+        if int(max_bond_dim) < 1:
+            raise ValueError(f"max_bond_dim must be >= 1, got {max_bond_dim}")
         self._name = name
         self.max_bond_dim = int(max_bond_dim)
         self.device = resolve_torch_device(device)
@@ -988,6 +1020,8 @@ class TorchMPSBackend(QuantumBackend):
                     nenv = torch.einsum("ab,asp,bsq->pq", nenv, a.conj(), a)
                 val = val + float(term["coeff"]) * (env[0, 0].real / nenv[0, 0].real.clamp(min=1e-12))
             outs.append(val)
+        if not outs:
+            return torch.zeros((0,), dtype=real_dtype, device=device)
         return torch.stack(outs)
 
     def forward_tensor(
@@ -1003,8 +1037,14 @@ class TorchMPSBackend(QuantumBackend):
         device = x_2d.device
         real_dtype, c_dtype = _complex_dtype(self.precision, device)
         n_q = circuit.num_qubits if num_qubits is None else num_qubits
+        if n_q < 1 or n_q > self._caps.max_qubits:
+            raise ValueError(
+                f"TorchMPSBackend supports 1..={self._caps.max_qubits} qubits, got {n_q}"
+            )
         gate_list = circuit.gates_as_dicts() if gates is None else gates
         obs_list = circuit.observables_as_dicts() if obs_dicts is None else obs_dicts
+        if x_2d.shape[0] == 0:
+            return torch.zeros((0, len(obs_list)), dtype=x_2d.dtype, device=device)
         rows = [
             self._forward_single(gate_list, obs_list, n_q, x_2d[b], weights, real_dtype, c_dtype, device)
             for b in range(x_2d.shape[0])
@@ -1020,6 +1060,20 @@ class TorchMPSBackend(QuantumBackend):
         seed: int = 42,
     ) -> ExecutionResult:
         del shots, seed
+        if not batch_inputs:
+            return ExecutionResult(
+                expectations=[],
+                forward_circuits=0,
+                backward_circuits=0,
+                total_shots=0,
+                circuit_depth=circuit.depth,
+                two_qubit_gates=circuit.two_qubit_gates,
+                execution_time_us=0,
+                backend_name=self._name,
+                is_hardware=False,
+                noise_active=False,
+                qwc_groups=max(1, len(circuit.qwc_groups())),
+            )
         t0 = time.perf_counter()
         real_dtype, _ = _complex_dtype(self.precision, self.device)
         with torch.no_grad():
@@ -1038,6 +1092,60 @@ class TorchMPSBackend(QuantumBackend):
             is_hardware=False,
             noise_active=False,
             qwc_groups=max(1, len(circuit.qwc_groups())),
+        )
+
+    def execute_batch_vjp(
+        self,
+        circuit: _burgq_core.CircuitSpec,
+        batch_inputs: list[list[float]],
+        weights: list[float],
+        grad_outputs: list[list[float]],
+        method: str = "backprop",
+        compute_input_grad: bool = True,
+        shots: int | None = None,
+        seed: int = 42,
+        epsilon: float = 1e-6,
+        perturbation: float = 0.05,
+        spsa_samples: int = 4,
+    ) -> VJPResult:
+        if shots is not None or method.lower() not in ("auto", "backprop"):
+            return super().execute_batch_vjp(
+                circuit, batch_inputs, weights, grad_outputs,
+                method="parameter_shift" if method.lower() == "auto" else method,
+                compute_input_grad=compute_input_grad, shots=shots, seed=seed,
+                epsilon=epsilon, perturbation=perturbation, spsa_samples=spsa_samples,
+            )
+        t0 = time.perf_counter()
+        if not batch_inputs:
+            return VJPResult(
+                grad_weights=[0.0] * circuit.num_weights,
+                grad_inputs=[] if compute_input_grad else None,
+                backward_circuits=0,
+                total_shots=0,
+                execution_time_us=0,
+                backend_name=self._name,
+            )
+        real_dtype, _ = _complex_dtype(self.precision, self.device)
+        x_t = torch.tensor(batch_inputs, dtype=real_dtype, device=self.device, requires_grad=compute_input_grad)
+        w_t = torch.tensor(weights, dtype=real_dtype, device=self.device, requires_grad=True)
+        go_t = torch.tensor(grad_outputs, dtype=real_dtype, device=self.device)
+        out = self.forward_tensor(circuit, x_t, w_t)
+        loss = (out * go_t).sum()
+        inputs_req: list[torch.Tensor] = [w_t] + ([x_t] if compute_input_grad else [])
+        grads = torch.autograd.grad(loss, inputs_req, allow_unused=True)
+        gw = grads[0].detach().cpu().double().tolist() if grads[0] is not None else [0.0] * circuit.num_weights
+        gx = (
+            grads[1].detach().cpu().double().tolist()
+            if compute_input_grad and len(grads) > 1 and grads[1] is not None
+            else ([[0.0] * circuit.num_inputs for _ in batch_inputs] if compute_input_grad else None)
+        )
+        return VJPResult(
+            grad_weights=gw,
+            grad_inputs=gx,
+            backward_circuits=len(batch_inputs),
+            total_shots=0,
+            execution_time_us=int((time.perf_counter() - t0) * 1_000_000),
+            backend_name=self._name,
         )
 
 

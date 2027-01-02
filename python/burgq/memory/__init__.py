@@ -1,4 +1,12 @@
-"""Memory management and long-term episodic context exports for BURG Q."""
+"""Memory management and long-term episodic context exports for BURG Q.
+
+`EpisodicContextStore` (which requires PyTorch) is lazy-loaded via `__getattr__` so
+pure-Rust memory arena inspection and `burgq memory` work cleanly without PyTorch.
+"""
+
+from __future__ import annotations
+
+from typing import Any
 
 from burgq.memory.arena import (
     clear_memory_pool,
@@ -9,7 +17,15 @@ from burgq.memory.arena import (
     reset_memory_stats,
     set_memory_budget_mb,
 )
-from burgq.memory.episodic import EpisodicContextStore
+
+
+def __getattr__(name: str) -> Any:
+    if name == "EpisodicContextStore":
+        from burgq.memory.episodic import EpisodicContextStore
+
+        return EpisodicContextStore
+    raise AttributeError(f"module 'burgq.memory' has no attribute {name!r}")
+
 
 __all__ = [
     "EpisodicContextStore",

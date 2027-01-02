@@ -80,7 +80,7 @@ class Linear4Bit(nn.Module):
             packed = (idx[0::2] << 4) | idx[1::2]
 
         self.register_buffer("weight_packed", packed.contiguous().to(device=dev))
-        self.register_buffer("scales", scales.squeeze(1).to(dtype=torch.float16, device=dev).contiguous())
+        self.register_buffer("scales", scales.squeeze(1).to(dtype=torch.float32, device=dev).contiguous())
         self.register_buffer("lut256", _build_nf4_lut256(dtype=compute_dtype).to(device=dev))
         if base_linear.bias is not None:
             self.register_buffer("bias", base_linear.bias.detach().clone().to(device=dev))
@@ -120,7 +120,7 @@ class Linear8Bit(nn.Module):
             scales = amax / 127.0
             q = torch.clamp(torch.round(w / scales), -127, 127).to(torch.int8)
         self.register_buffer("weight_int8", q.contiguous().to(device=dev))
-        self.register_buffer("scales", scales.squeeze(1).to(dtype=torch.float16, device=dev).contiguous())
+        self.register_buffer("scales", scales.squeeze(1).to(dtype=torch.float32, device=dev).contiguous())
         if base_linear.bias is not None:
             self.register_buffer("bias", base_linear.bias.detach().clone().to(device=dev))
         else:

@@ -62,11 +62,16 @@ class BurgQBPETokenizer:
 
     def __init__(self, tokenizer_obj: Any) -> None:
         self._tok = tokenizer_obj
-        self.pad_token_id = int(self._tok.token_to_id("<|pad|>") or 0)
-        self.bos_token_id = int(self._tok.token_to_id("<|bos|>") or 1)
-        self.eos_token_id = int(self._tok.token_to_id("<|eos|>") or 2)
-        self.im_start_id = int(self._tok.token_to_id("<|im_start|>") or 3)
-        self.im_end_id = int(self._tok.token_to_id("<|im_end|>") or 4)
+
+        def _tid(tok_s: str, default: int) -> int:
+            val = self._tok.token_to_id(tok_s)
+            return int(val) if val is not None else default
+
+        self.pad_token_id = _tid("<|pad|>", 0)
+        self.bos_token_id = _tid("<|bos|>", 1)
+        self.eos_token_id = _tid("<|eos|>", 2)
+        self.im_start_id = _tid("<|im_start|>", 3)
+        self.im_end_id = _tid("<|im_end|>", 4)
         self.vocab_size = int(self._tok.get_vocab_size())
 
     @classmethod
@@ -181,8 +186,12 @@ def format_chat_messages(
     return "".join(parts)
 
 
-class PackedSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
-    """Packs multiple `(prompt, response)` token sequences into fixed-length blocks with `-100` prompt masking."""
+class PackedSequenceDataset(Dataset[Any]):
+    """Packs multiple `(prompt, response)` or multi-turn conversations into fixed-length blocks.
+
+    Preserves exact multi-turn dialogue order and optionally returns per-token `doc_ids` for
+    block-diagonal causal attention & GDN-2 document-boundary resets.
+    """
 
     def __init__(
         self,
@@ -191,50 +200,70 @@ class PackedSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         *,
         max_seq_length: int = 256,
         assistant_only_loss: bool = True,
+        return_doc_ids: bool = False,
     ) -> None:
         self.max_seq_length = int(max_seq_length)
-        pad_id = int(getattr(tokenizer, "pad_token_id", 0) or 0)
-        eos_id = int(getattr(tokenizer, "eos_token_id", 2) or 2)
+        self.return_doc_ids = bool(return_doc_ids)
+        raw_pad = getattr(tokenizer, "pad_token_id", 0)
+        pad_id = int(raw_pad) if raw_pad is not None else 0
+        raw_eos = getattr(tokenizer, "eos_token_id", 2)
+        eos_id = int(raw_eos) if raw_eos is not None else 2
 
         stream_ids: list[int] = []
         stream_labels: list[int] = []
-        for s in samples:
+        stream_docs: list[int] = []
+        for doc_idx, s in enumerate(samples):
+            sample_ids: list[int] = []
+            sample_labels: list[int] = []
             if "messages" in s:
-                prompt_text = format_chat_messages(
-                    [m for m in s["messages"] if m["role"] != "assistant"]
-                )
-                asst_text = "".join(m["content"] for m in s["messages"] if m["role"] == "assistant")
+                for mi, m in enumerate(s["messages"]):
+                    turn_txt = f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n"
+                    t_ids = tokenizer.encode(turn_txt, add_bos=(mi == 0), add_eos=False)
+                    sample_ids.extend(t_ids)
+                    if assistant_only_loss and m.get("role") != "assistant":
+                        sample_labels.extend([-100] * len(t_ids))
+                    else:
+                        sample_labels.extend(t_ids)
+                if not sample_ids or sample_ids[-1] != eos_id:
+                    sample_ids.append(eos_id)
+                    sample_labels.append(eos_id if not assistant_only_loss else -100)
             else:
                 prompt_text = str(s.get("prompt", ""))
                 asst_text = str(s.get("response", s.get("completion", s.get("text", ""))))
-            p_ids = tokenizer.encode(prompt_text, add_bos=True, add_eos=False) if prompt_text else []
-            r_ids = tokenizer.encode(asst_text, add_bos=(not p_ids), add_eos=True)
-            if not r_ids or r_ids[-1] != eos_id:
-                r_ids.append(eos_id)
-            stream_ids.extend(p_ids + r_ids)
-            if assistant_only_loss:
-                stream_labels.extend([-100] * len(p_ids) + r_ids)
-            else:
-                stream_labels.extend(p_ids + r_ids)
+                p_ids = tokenizer.encode(prompt_text, add_bos=True, add_eos=False) if prompt_text else []
+                r_ids = tokenizer.encode(asst_text, add_bos=(not p_ids), add_eos=True)
+                if not r_ids or r_ids[-1] != eos_id:
+                    r_ids.append(eos_id)
+                sample_ids = p_ids + r_ids
+                sample_labels = ([-100] * len(p_ids) + r_ids) if assistant_only_loss else list(sample_ids)
+            stream_ids.extend(sample_ids)
+            stream_labels.extend(sample_labels)
+            stream_docs.extend([doc_idx] * len(sample_ids))
 
         self.input_ids: list[torch.Tensor] = []
         self.labels: list[torch.Tensor] = []
+        self.doc_ids: list[torch.Tensor] = []
         for start in range(0, len(stream_ids), self.max_seq_length):
             chunk_i = stream_ids[start : start + self.max_seq_length]
             chunk_l = stream_labels[start : start + self.max_seq_length]
+            chunk_d = stream_docs[start : start + self.max_seq_length]
             if len(chunk_i) < 2:
                 continue
             pad_len = self.max_seq_length - len(chunk_i)
             if pad_len > 0:
                 chunk_i = chunk_i + [pad_id] * pad_len
                 chunk_l = chunk_l + [-100] * pad_len
+                chunk_d = chunk_d + [-1] * pad_len
             self.input_ids.append(torch.tensor(chunk_i, dtype=torch.long))
             self.labels.append(torch.tensor(chunk_l, dtype=torch.long))
+            self.doc_ids.append(torch.tensor(chunk_d, dtype=torch.long))
 
     def __len__(self) -> int:
         return len(self.input_ids)
 
-    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def __getitem__(self, idx: int) -> Any:
+        if self.return_doc_ids:
+            return self.input_ids[idx], self.labels[idx], self.doc_ids[idx]
         return self.input_ids[idx], self.labels[idx]
 
 

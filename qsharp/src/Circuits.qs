@@ -17,6 +17,9 @@ namespace BurgQ.Circuits {
 
     /// Prepare an n-qubit GHZ state (|0...0> + |1...1>) / sqrt(2) and measure in Z basis.
     operation PrepareGHZState(n : Int) : Result[] {
+        if n < 1 {
+            fail $"PrepareGHZState requires n >= 1, got {n}";
+        }
         use qs = Qubit[n];
         H(qs[0]);
         for i in 0..n - 2 {
@@ -35,6 +38,16 @@ namespace BurgQ.Circuits {
         entangler : Int,
         pauliCodes : Int[]
     ) : Result[] {
+        if nQubits < 1 {
+            fail $"RunVariationalLayer requires nQubits >= 1, got {nQubits}";
+        }
+        if nLayers < 0 {
+            fail $"RunVariationalLayer requires nLayers >= 0, got {nLayers}";
+        }
+        let neededWeights = nLayers * 2 * nQubits;
+        if Length(weights) < neededWeights {
+            fail $"RunVariationalLayer requires at least {neededWeights} weights, got {Length(weights)}";
+        }
         use qs = Qubit[nQubits];
         EncodeAngleRy(features, qs);
         mutable wIdx = 0;
@@ -64,6 +77,16 @@ namespace BurgQ.Circuits {
         nLayers : Int,
         pauliCodes : Int[]
     ) : Result[] {
+        if nQubits < 1 {
+            fail $"RunStronglyEntangling requires nQubits >= 1, got {nQubits}";
+        }
+        if nLayers < 0 {
+            fail $"RunStronglyEntangling requires nLayers >= 0, got {nLayers}";
+        }
+        let neededWeights = nLayers * 3 * nQubits;
+        if Length(weights) < neededWeights {
+            fail $"RunStronglyEntangling requires at least {neededWeights} weights, got {Length(weights)}";
+        }
         use qs = Qubit[nQubits];
         EncodeAngleRy(features, qs);
         mutable wIdx = 0;
@@ -97,6 +120,16 @@ namespace BurgQ.Circuits {
         nLayers : Int,
         pauliCodes : Int[]
     ) : Result[] {
+        if nQubits < 1 {
+            fail $"RunDataReuploading requires nQubits >= 1, got {nQubits}";
+        }
+        if nLayers < 0 {
+            fail $"RunDataReuploading requires nLayers >= 0, got {nLayers}";
+        }
+        let neededWeights = nLayers * 2 * nQubits;
+        if Length(weights) < neededWeights {
+            fail $"RunDataReuploading requires at least {neededWeights} weights, got {Length(weights)}";
+        }
         use qs = Qubit[nQubits];
         mutable wIdx = 0;
         for _ in 0..nLayers - 1 {
@@ -160,8 +193,14 @@ namespace BurgQ.Circuits {
         angles : Double[],
         pauliCodes : Int[]
     ) : Result[] {
-        use qs = Qubit[nQubits];
+        if nQubits < 1 {
+            fail $"ExecuteGateTape requires nQubits >= 1, got {nQubits}";
+        }
         let count = Length(gateCodes);
+        if Length(q0s) != count or Length(q1s) != count or Length(angles) != count {
+            fail $"ExecuteGateTape array length mismatch: gateCodes={count}, q0s={Length(q0s)}, q1s={Length(q1s)}, angles={Length(angles)}";
+        }
+        use qs = Qubit[nQubits];
         for i in 0..count - 1 {
             ApplyGateCode(gateCodes[i], q0s[i], q1s[i], angles[i], qs);
         }
@@ -220,6 +259,9 @@ namespace BurgQ.Circuits {
         qs : Qubit[]
     ) : Unit {
         let count = Length(gateCodes);
+        if Length(q0s) != count or Length(q1s) != count or Length(angles) != count {
+            fail $"ApplyGateTape array length mismatch: gateCodes={count}, q0s={Length(q0s)}, q1s={Length(q1s)}, angles={Length(angles)}";
+        }
         for i in 0..count - 1 {
             ApplyGateCode(gateCodes[i], q0s[i], q1s[i], angles[i], qs);
         }
@@ -233,8 +275,14 @@ namespace BurgQ.Circuits {
         q1s : Int[],
         angles : Double[]
     ) : Unit {
-        use qs = Qubit[nQubits];
+        if nQubits < 1 {
+            fail $"ExecuteGateTapeDump requires nQubits >= 1, got {nQubits}";
+        }
         let count = Length(gateCodes);
+        if Length(q0s) != count or Length(q1s) != count or Length(angles) != count {
+            fail $"ExecuteGateTapeDump array length mismatch: gateCodes={count}, q0s={Length(q0s)}, q1s={Length(q1s)}, angles={Length(angles)}";
+        }
+        use qs = Qubit[nQubits];
         for i in 0..count - 1 {
             ApplyGateCode(gateCodes[i], q0s[i], q1s[i], angles[i], qs);
         }

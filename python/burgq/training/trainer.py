@@ -80,7 +80,7 @@ class Trainer:
         self.weight_decay = float(weight_decay)
         self.gradient_clip = gradient_clip
         self.seed = int(seed)
-        self.log_interval = int(log_interval)
+        self.log_interval = max(1, int(log_interval))
         self.grad_accum_steps = max(1, int(grad_accum_steps))
         self.amp_dtype = amp_dtype
         self.lr_scheduler_spec = lr_scheduler
@@ -93,6 +93,7 @@ class Trainer:
         self.loss_fn: nn.Module | None = None
         self.history: list[EpochMetrics] = []
         self._is_classification: bool = True
+        self._is_bce: bool = False
         self.amp: AMPOrchestrator | None = None
         self.scaler: torch.amp.GradScaler | None = None
         self._scheduler_per_step: bool = False
@@ -120,22 +121,29 @@ class Trainer:
 
     def _resolve_loss(self, targets: torch.Tensor) -> nn.Module:
         if isinstance(self.loss_spec, nn.Module):
-            self._is_classification = isinstance(self.loss_spec, (nn.CrossEntropyLoss, nn.NLLLoss))
+            self._is_bce = isinstance(self.loss_spec, nn.BCEWithLogitsLoss)
+            self._is_classification = isinstance(
+                self.loss_spec, (nn.CrossEntropyLoss, nn.NLLLoss, nn.BCEWithLogitsLoss)
+            )
             return self.loss_spec
         name = self.loss_spec.lower()
         if name == "auto":
+            self._is_bce = False
             if targets.dtype in (torch.int64, torch.int32, torch.long):
                 self._is_classification = True
                 return nn.CrossEntropyLoss()
             self._is_classification = False
             return nn.MSELoss()
         if name in ("ce", "cross_entropy"):
+            self._is_bce = False
             self._is_classification = True
             return nn.CrossEntropyLoss()
         if name == "mse":
+            self._is_bce = False
             self._is_classification = False
             return nn.MSELoss()
         if name == "bce":
+            self._is_bce = True
             self._is_classification = True
             return nn.BCEWithLogitsLoss()
         raise ValueError(f"Unsupported loss '{self.loss_spec}'. Expected: auto, cross_entropy, mse, bce.")
@@ -195,6 +203,11 @@ class Trainer:
             if val_data is not None
             else None
         )
+        # Configure AMP & promote trainable FP16 master params BEFORE initializing optimizer / resuming
+        self.amp = AMPOrchestrator(self.device, amp_dtype=self.amp_dtype, promote_fp16_masters=True)
+        self.amp.prepare_model(self.model)
+        self.scaler = self.amp.scaler
+
         self._ensure_initialized(train_loader)
         assert self.optimizer is not None and self.loss_fn is not None
 
@@ -225,10 +238,6 @@ class Trainer:
             quantum_learning_rate=self.quantum_learning_rate,
             optimizer=self.optimizer_spec if isinstance(self.optimizer_spec, str) else self.optimizer_spec.__class__.__name__,
         )
-
-        self.amp = AMPOrchestrator(self.device, amp_dtype=self.amp_dtype, promote_fp16_masters=True)
-        self.amp.prepare_model(self.model)
-        self.scaler = self.amp.scaler
 
         if self.scheduler is None and self.lr_scheduler_spec is not None:
             sched_name = self.lr_scheduler_spec.lower()
@@ -311,7 +320,7 @@ class Trainer:
                             if self.amp is not None:
                                 self.amp.clear_stale_fp16_grads(self.model)
                             self.scaler.unscale_(self.optimizer.inner)
-                            stats = self.optimizer.step()
+                            stats = self.optimizer.step(scaler=self.scaler)
                             self.scaler.update()
                         else:
                             stats = self.optimizer.step()
@@ -326,9 +335,13 @@ class Trainer:
                     bsz = int(by.shape[0])
                     running_loss += float(loss.item()) * bsz
                     n_samples += bsz
-                    if self._is_classification and logits.ndim >= 2:
-                        all_preds.append(logits.detach().argmax(dim=-1).cpu().numpy())
-                        all_targets.append(by.detach().cpu().numpy())
+                    if self._is_classification:
+                        if self._is_bce:
+                            all_preds.append((logits.detach() > 0.0).long().reshape(-1).cpu().numpy())
+                            all_targets.append((by.detach() > 0.5).long().reshape(-1).cpu().numpy())
+                        elif logits.ndim >= 2:
+                            all_preds.append(logits.detach().argmax(dim=-1).cpu().numpy())
+                            all_targets.append(by.detach().cpu().numpy())
 
                 if self.scheduler is not None and not self._scheduler_per_step:
                     self.scheduler.step()
@@ -448,9 +461,13 @@ class Trainer:
             bsz = int(by.shape[0])
             running_loss += float(loss.item()) * bsz
             n_samples += bsz
-            if self._is_classification and out.ndim >= 2:
-                preds.append(out.argmax(dim=-1).cpu().numpy())
-                targets.append(by.cpu().numpy())
+            if self._is_classification:
+                if self._is_bce:
+                    preds.append((out > 0.0).long().reshape(-1).cpu().numpy())
+                    targets.append((by > 0.5).long().reshape(-1).cpu().numpy())
+                elif out.ndim >= 2:
+                    preds.append(out.argmax(dim=-1).cpu().numpy())
+                    targets.append(by.cpu().numpy())
 
         metrics: dict[str, float] = {"loss": running_loss / max(1, n_samples)}
         if preds:

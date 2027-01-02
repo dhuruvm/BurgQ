@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import hashlib
 import time
 from typing import Any
 
@@ -109,7 +111,7 @@ class CalibratedHardwareTwinBackend(QuantumBackend):
         self.default_shots = default_shots
         self.mitigator = mitigator
         self.router = router.lower()
-        self._route_cache: dict[tuple[Any, ...], _burgq_core.CircuitSpec] = {}
+        self._route_cache: OrderedDict[tuple[Any, ...], _burgq_core.CircuitSpec] = OrderedDict()
         self._noisy = NoisySimulatorBackend(
             depolarizing_1q=depolarizing_1q,
             depolarizing_2q=depolarizing_2q,
@@ -142,6 +144,26 @@ class CalibratedHardwareTwinBackend(QuantumBackend):
     def capabilities(self) -> BackendCapabilities:
         return self._caps
 
+    def _get_or_route_sabre(self, circuit: _burgq_core.CircuitSpec, n_phys: int) -> _burgq_core.CircuitSpec:
+        """Route circuit onto physical topology using a full structural BHIR hash cache key."""
+        bhir_digest = hashlib.blake2b(
+            circuit.to_bhir_json("parameter_shift", self._name).encode("utf-8"),
+            digest_size=16,
+        ).hexdigest()
+        rkey = (bhir_digest, n_phys, tuple(self.coupling_map))
+        cached = self._route_cache.get(rkey)
+        if cached is not None:
+            self._route_cache.move_to_end(rkey)
+            return cached
+        routed_spec, _layout = circuit.route_sabre(
+            n_phys,
+            [(int(u), int(v)) for u, v in self.coupling_map],
+        )
+        self._route_cache[rkey] = routed_spec
+        while len(self._route_cache) > 256:
+            self._route_cache.popitem(last=False)
+        return routed_spec
+
     def execute_batch_forward(
         self,
         circuit: _burgq_core.CircuitSpec,
@@ -156,14 +178,7 @@ class CalibratedHardwareTwinBackend(QuantumBackend):
 
         use_rust = self.router == "rust_sabre" and hasattr(circuit, "route_sabre")
         if use_rust:
-            rkey = (circuit.name, circuit.num_qubits, circuit.num_gates, n_phys, tuple(self.coupling_map))
-            if rkey not in self._route_cache:
-                routed_spec, _layout = circuit.route_sabre(
-                    n_phys,
-                    [(int(u), int(v)) for u, v in self.coupling_map],
-                )
-                self._route_cache[rkey] = routed_spec
-            routed_spec = self._route_cache[rkey]
+            routed_spec = self._get_or_route_sabre(circuit, n_phys)
             if self.mitigator is not None:
                 from burgq.mitigation import MitigatedBackendWrapper
 
@@ -279,14 +294,7 @@ class CalibratedHardwareTwinBackend(QuantumBackend):
     ) -> Any:
         if self.router == "rust_sabre" and hasattr(circuit, "route_sabre"):
             n_phys = max(self.num_qubits, circuit.num_qubits)
-            rkey = (circuit.name, circuit.num_qubits, circuit.num_gates, n_phys, tuple(self.coupling_map))
-            if rkey not in self._route_cache:
-                routed_spec, _ = circuit.route_sabre(
-                    n_phys,
-                    [(int(u), int(v)) for u, v in self.coupling_map],
-                )
-                self._route_cache[rkey] = routed_spec
-            routed_spec = self._route_cache[rkey]
+            routed_spec = self._get_or_route_sabre(circuit, n_phys)
             if self.mitigator is not None:
                 from burgq.mitigation import MitigatedBackendWrapper
 

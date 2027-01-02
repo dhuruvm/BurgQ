@@ -146,6 +146,8 @@ class ZeroNoiseExtrapolator:
         factors = tuple(float(s) for s in scale_factors)
         if not factors or any((not math.isfinite(s)) or s < 1.0 for s in factors):
             raise ValueError(f"ZNE scale_factors must be finite values >= 1.0, got {factors}")
+        if len(set(factors)) != len(factors) or any(factors[i] >= factors[i + 1] for i in range(len(factors) - 1)):
+            raise ValueError(f"ZNE scale_factors must be strictly increasing and unique, got {factors}")
         if eff_method not in ("richardson", "linear", "exponential"):
             raise ValueError(
                 f"Unsupported ZNE method '{eff_method}'. Expected: richardson, linear, exponential."
@@ -239,23 +241,34 @@ class ZeroNoiseExtrapolator:
 class PauliTwirlingMitigator:
     """Randomized compiling / Pauli twirling converting coherent 2Q errors into stochastic Pauli noise."""
 
+    # Complete 16-element exact CNOT Pauli twirling group:
+    # (pre_c, pre_t, post_c, post_t) satisfying (post_c x post_t) CNOT (pre_c x pre_t) = +/- CNOT
+    _CNOT_TWIRL_TABLE: tuple[tuple[str, str, str, str], ...] = (
+        ("I", "I", "I", "I"),
+        ("I", "X", "I", "X"),
+        ("I", "Y", "Z", "Y"),
+        ("I", "Z", "Z", "Z"),
+        ("X", "I", "X", "X"),
+        ("X", "X", "X", "I"),
+        ("X", "Y", "Y", "Z"),
+        ("X", "Z", "Y", "Y"),
+        ("Y", "I", "Y", "X"),
+        ("Y", "X", "Y", "I"),
+        ("Y", "Y", "X", "Z"),
+        ("Y", "Z", "X", "Y"),
+        ("Z", "I", "Z", "I"),
+        ("Z", "X", "Z", "X"),
+        ("Z", "Y", "I", "Y"),
+        ("Z", "Z", "I", "Z"),
+    )
+
     def __init__(self, num_twirls: int = 4) -> None:
         self.num_twirls = max(1, int(num_twirls))
 
     def _twirl_circuit(
         self, circuit: _burgq_core.CircuitSpec, rng: np.random.Generator
     ) -> _burgq_core.CircuitSpec:
-        # CNOT-invariant Pauli pairs (P_ctrl, P_targ) -> (P'_ctrl, P'_targ) preserving exact unitary
-        cnot_twirls = [
-            ("I", "I", "I", "I"),
-            ("I", "X", "I", "X"),
-            ("I", "Z", "Z", "Z"),
-            ("Z", "I", "Z", "I"),
-            ("X", "I", "X", "X"),
-            ("X", "X", "X", "I"),
-            ("Z", "Z", "I", "Z"),
-            ("Y", "Y", "Z", "X"),
-        ]
+        cnot_twirls = self._CNOT_TWIRL_TABLE
         tw = _burgq_core.CircuitSpec(
             f"{circuit.name}_twirl", circuit.num_qubits, circuit.num_inputs, circuit.num_weights
         )
@@ -320,8 +333,14 @@ class ProbabilisticErrorCancellation:
     """Quasi-probability Probabilistic Error Cancellation (PEC) inverting known depolarizing rates."""
 
     def __init__(self, depolarizing_1q: float = 0.0, depolarizing_2q: float = 0.0) -> None:
-        self.depolarizing_1q = float(depolarizing_1q)
-        self.depolarizing_2q = float(depolarizing_2q)
+        d1 = float(depolarizing_1q)
+        d2 = float(depolarizing_2q)
+        if not (math.isfinite(d1) and 0.0 <= d1 < 1.0):
+            raise ValueError(f"depolarizing_1q must be in [0.0, 1.0), got {depolarizing_1q}")
+        if not (math.isfinite(d2) and 0.0 <= d2 < 1.0):
+            raise ValueError(f"depolarizing_2q must be in [0.0, 1.0), got {depolarizing_2q}")
+        self.depolarizing_1q = d1
+        self.depolarizing_2q = d2
 
     def sampling_overhead(self, circuit: _burgq_core.CircuitSpec) -> float:
         """Exact L1 quasi-probability norm `gamma_total` controlling variance amplification."""
@@ -329,7 +348,8 @@ class ProbabilisticErrorCancellation:
         n2 = circuit.two_qubit_gates
         g1 = (1.0 + 0.5 * self.depolarizing_1q) / max(0.1, 1.0 - self.depolarizing_1q)
         g2 = (1.0 + 0.875 * self.depolarizing_2q) / max(0.1, 1.0 - self.depolarizing_2q)
-        return float((g1 ** n1) * (g2 ** n2))
+        log_ov = n1 * math.log(g1) + n2 * math.log(g2)
+        return float(math.exp(min(700.0, log_ov)))
 
     def execute_forward(
         self,
@@ -528,6 +548,14 @@ class MitigatedBackendWrapper:
         grad_w = [0.0] * n_w
         grad_x = [[0.0] * n_x for _ in range(b_size)] if compute_input_grad else None
         method_l = method.lower()
+        if method_l == "auto":
+            method_l = "parameter_shift"
+        if method_l == "finite_diff" and (not math.isfinite(epsilon) or epsilon <= 0.0):
+            raise ValueError(f"finite_diff epsilon must be finite and > 0, got {epsilon}")
+        if method_l == "spsa" and (not math.isfinite(perturbation) or perturbation <= 0.0 or spsa_samples < 1):
+            raise ValueError(
+                f"spsa requires finite perturbation > 0 and spsa_samples >= 1, got ({perturbation}, {spsa_samples})"
+            )
         backward_circuits = 0
         total_shots = 0
 

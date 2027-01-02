@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from typing import Any
@@ -35,40 +36,51 @@ def parse_azure_histogram(
     num_qubits: int,
     eff_shots: int,
 ) -> list[list[int]]:
-    """Parse Azure Quantum result histograms across Q# tuple strings and compact provider bitstrings.
+    """Parse Azure Quantum result histograms across Q# tuple strings, bitstrings, and int keys.
 
-    Fixes `F-01`:
     - Never inflates zero-probability buckets into fabricated shots.
-    - Supports both Q# tuple keys `"(Zero, One)"` and compact bitstrings `"010"` (IonQ/Rigetti).
+    - Supports Q# tuple keys `"(Zero, One)"`, compact bitstrings `"010"`, and integer bitmasks `2`.
     """
+    if eff_shots < 1 or num_qubits < 1:
+        return []
     bit_rows: list[list[int]] = []
+    positive_entries: list[tuple[float, list[int]]] = []
     for key, prob in hist.items():
         p_val = float(prob)
-        if p_val <= 0.0:
+        if not math.isfinite(p_val) or p_val <= 0.0:
             continue
-        count = int(round(p_val * eff_shots))
-        if count <= 0:
-            continue
-        raw = str(key).strip().strip("()[] ")
-        if "," in raw:
-            bits = [
-                1 if tok.strip().lower() in ("1", "one", "true") else 0
-                for tok in raw.split(",")
-                if tok.strip()
-            ]
-        elif raw and all(ch in ("0", "1") for ch in raw):
-            bits = [int(ch) for ch in raw]
+        if isinstance(key, int) and not isinstance(key, bool):
+            bits = [(key >> q) & 1 for q in range(num_qubits)]
         else:
-            bits = [
-                1 if tok.strip().lower() in ("1", "one", "true") else 0
-                for tok in raw.split()
-                if tok.strip()
-            ]
+            raw = str(key).strip().strip("()[] ")
+            if "," in raw:
+                bits = [
+                    1 if tok.strip().lower() in ("1", "one", "true") else 0
+                    for tok in raw.split(",")
+                    if tok.strip()
+                ]
+            elif raw and all(ch in ("0", "1") for ch in raw):
+                bits = [int(ch) for ch in raw]
+            elif raw.isdigit():
+                iv = int(raw)
+                bits = [(iv >> q) & 1 for q in range(num_qubits)]
+            else:
+                bits = [
+                    1 if tok.strip().lower() in ("1", "one", "true") else 0
+                    for tok in raw.split()
+                    if tok.strip()
+                ]
         if len(bits) < num_qubits:
             bits = bits + [0] * (num_qubits - len(bits))
         elif len(bits) > num_qubits:
             bits = bits[:num_qubits]
-        bit_rows.extend([bits] * count)
+        positive_entries.append((p_val, bits))
+        count = int(round(p_val * eff_shots))
+        if count > 0:
+            bit_rows.extend([bits] * count)
+    if not bit_rows and positive_entries:
+        _, best_bits = max(positive_entries, key=lambda item: item[0])
+        bit_rows.append(best_bits)
     return bit_rows
 
 
@@ -87,10 +99,13 @@ class AzureQuantumBackend(QuantumBackend):
         resource_id: str | None = None,
         location: str | None = None,
         default_shots: int = 1024,
+        job_timeout_s: float = 600.0,
         ledger: Any | None = None,
         cost_budget: Any | None = None,
         fallback_backend: QuantumBackend | None = None,
     ) -> None:
+        if int(default_shots) < 1:
+            raise ValueError(f"default_shots must be >= 1, got {default_shots}")
         spec = AZURE_TARGET_SPECS.get(
             target,
             {"max_qubits": 20, "profile": "base", "is_hardware": True},
@@ -98,7 +113,8 @@ class AzureQuantumBackend(QuantumBackend):
         self.target = target
         self.resource_id = resource_id or os.environ.get("AZURE_QUANTUM_RESOURCE_ID")
         self.location = location or os.environ.get("AZURE_QUANTUM_LOCATION")
-        self.default_shots = default_shots
+        self.default_shots = int(default_shots)
+        self.job_timeout_s = float(job_timeout_s)
         self.ledger = ledger
         self.cost_budget = cost_budget
         self.fallback_backend = fallback_backend
@@ -214,22 +230,39 @@ class AzureQuantumBackend(QuantumBackend):
                 f"Live Azure Quantum submission blocked: {auth.reason} "
                 "Use prepare_qir_job_payload() for offline QIR validation or choose a local simulator."
             )
-        eff_shots_check = int(shots if shots is not None else self.default_shots)
-        if self.cost_budget is not None:
-            self.cost_budget.check_and_consume(
-                shots=eff_shots_check * max(1, len(batch_inputs)) * max(1, len(circuit.qwc_groups())),
-                jobs=max(1, len(batch_inputs)) * max(1, len(circuit.qwc_groups())),
-            )
+        eff_shots = int(shots if shots is not None else self.default_shots)
+        if eff_shots < 1:
+            raise ValueError(f"shots must be >= 1, got {eff_shots}")
         try:
             from azure.quantum import Workspace
-            from azure.quantum.target.microsoft import MicrosoftElementsQirTarget  # noqa: F401
         except ImportError as exc:
             raise BackendUnavailableError(
                 "Optional 'azure-quantum' SDK is not installed. Install with: pip install 'burgq[azure]'"
             ) from exc
 
+        if not batch_inputs:
+            return ExecutionResult(
+                expectations=[],
+                forward_circuits=0,
+                backward_circuits=0,
+                total_shots=0,
+                circuit_depth=circuit.depth,
+                two_qubit_gates=circuit.two_qubit_gates,
+                execution_time_us=0,
+                backend_name=self._name,
+                is_hardware=self._caps.is_hardware,
+                noise_active=self._caps.is_hardware,
+                qwc_groups=max(1, len(circuit.qwc_groups())),
+                calibration_metadata={"target": self.target, "profile": self._caps.target_profile},
+            )
+
+        if self.cost_budget is not None:
+            self.cost_budget.check_and_consume(
+                shots=eff_shots * len(batch_inputs) * max(1, len(circuit.qwc_groups())),
+                jobs=len(batch_inputs) * max(1, len(circuit.qwc_groups())),
+            )
+
         t0 = time.perf_counter()
-        eff_shots = int(shots if shots is not None else self.default_shots)
         ws_kwargs: dict[str, Any] = {"resource_id": self.resource_id}
         if self.location:
             ws_kwargs["location"] = self.location
@@ -271,7 +304,10 @@ class AzureQuantumBackend(QuantumBackend):
                         shots=eff_shots,
                     )
                 try:
-                    result = job.get_results()
+                    try:
+                        result = job.get_results(timeout_secs=self.job_timeout_s)
+                    except TypeError:
+                        result = job.get_results()
                 except Exception as exc:
                     if self.ledger is not None:
                         self.ledger.record_failed(last_job_id, str(exc))

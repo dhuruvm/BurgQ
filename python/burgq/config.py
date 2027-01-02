@@ -105,12 +105,16 @@ class ProvenanceRecord:
         from burgq import _burgq_core
 
         pkg_versions: dict[str, str] = {}
+        dist_names = {
+            "sklearn": "scikit-learn",
+            "qiskit_ibm_runtime": "qiskit-ibm-runtime",
+        }
         for mod_name in ("numpy", "scipy", "sklearn", "torch", "qdk", "qiskit", "qiskit_ibm_runtime"):
             try:
                 import importlib.metadata
 
                 pkg_versions[mod_name] = importlib.metadata.version(
-                    mod_name.replace("_", "-") if mod_name == "qiskit_ibm_runtime" else mod_name
+                    dist_names.get(mod_name, mod_name)
                 )
             except Exception:
                 try:

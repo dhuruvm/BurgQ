@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import math
 from typing import Any
 
@@ -15,11 +16,12 @@ from burgq.layers.quantum import QuantumLayer
 class BarrenPlateauMonitor:
     """Tracks quantum parameter gradient norms & variance across steps to flag vanishing gradients."""
 
-    def __init__(self, threshold: float = 1e-6, window: int = 5) -> None:
+    def __init__(self, threshold: float = 1e-6, window: int = 5, max_history: int = 2048) -> None:
         self.threshold = float(threshold)
-        self.window = int(window)
-        self.norm_history: list[float] = []
-        self.var_history: list[float] = []
+        self.window = max(1, int(window))
+        self._max_history = max(self.window, int(max_history))
+        self.norm_history: collections.deque[float] = collections.deque(maxlen=self._max_history)
+        self.var_history: collections.deque[float] = collections.deque(maxlen=self._max_history)
 
     def update(self, q_params: list[torch.nn.Parameter]) -> dict[str, Any]:
         grads = [p.grad.detach().cpu().reshape(-1).double() for p in q_params if p.grad is not None]
@@ -32,8 +34,8 @@ class BarrenPlateauMonitor:
         self.var_history.append(var)
         warning = False
         if len(self.var_history) >= self.window:
-            recent = self.var_history[-self.window :]
-            warning = all(v < self.threshold for v in recent)
+            recent = list(self.var_history)[-self.window :]
+            warning = all(math.isfinite(v) and v < self.threshold for v in recent)
         return {"norm": norm, "variance": var, "warning": warning}
 
 
@@ -63,8 +65,13 @@ class QuantumNaturalGradientOptimizer:
         self.metric_samples = int(metric_samples)
         self.gradient_clip = gradient_clip
         self.q_layers = [m for m in model.modules() if isinstance(m, QuantumLayer) and m.weights.requires_grad]
-        self.quantum_params = [m.weights for m in self.q_layers]
-        q_ids = {id(p) for p in self.quantum_params}
+        seen_q: set[int] = set()
+        self.quantum_params = []
+        for m in self.q_layers:
+            if id(m.weights) not in seen_q:
+                seen_q.add(id(m.weights))
+                self.quantum_params.append(m.weights)
+        q_ids = seen_q
         self.classical_params = [
             p for p in model.parameters() if p.requires_grad and id(p) not in q_ids
         ]
@@ -146,7 +153,7 @@ class QuantumNaturalGradientOptimizer:
                 )
                 continue
 
-    def step(self) -> dict[str, Any]:
+    def step(self, *, scaler: torch.amp.GradScaler | None = None) -> dict[str, Any]:
         c_grads = [p.grad.detach().cpu().reshape(-1).double() for p in self.classical_params if p.grad is not None]
         c_norm = float(torch.linalg.vector_norm(torch.cat(c_grads)).item()) if c_grads else 0.0
         bp = self.bp_monitor.update(self.quantum_params)
@@ -158,19 +165,38 @@ class QuantumNaturalGradientOptimizer:
             if all_params:
                 torch.nn.utils.clip_grad_norm_(all_params, self.gradient_clip)
 
-        self.inner.step()
+        if scaler is not None:
+            scaler.step(self.inner)
+        else:
+            self.inner.step()
         return {
-            "classical_grad_norm": c_norm if math.isfinite(c_norm) else 0.0,
+            "classical_grad_norm": c_norm,
             "quantum_grad_norm": bp["norm"],
             "quantum_grad_variance": bp["variance"],
             "barren_plateau_warning": bp["warning"],
+            "has_nonfinite_grad": (not math.isfinite(c_norm)) or (not math.isfinite(bp["norm"])),
         }
 
     def state_dict(self) -> dict[str, Any]:
-        return self.inner.state_dict()
+        sd = self.inner.state_dict()
+        if self._metric_ema:
+            sd["burgq_metric_ema"] = {
+                str(idx): self._metric_ema[id(ql)].detach().cpu()
+                for idx, ql in enumerate(self.q_layers)
+                if id(ql) in self._metric_ema
+            }
+        return sd
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
-        self.inner.load_state_dict(state)
+        raw = dict(state)
+        ema_blob = raw.pop("burgq_metric_ema", None)
+        self.inner.load_state_dict(raw)
+        if isinstance(ema_blob, dict):
+            self._metric_ema.clear()
+            for idx_str, mat in ema_blob.items():
+                idx = int(idx_str)
+                if 0 <= idx < len(self.q_layers):
+                    self._metric_ema[id(self.q_layers[idx])] = mat.detach().cpu().double()
 
 
 class HybridOptimizer:
@@ -187,10 +213,13 @@ class HybridOptimizer:
     ) -> None:
         self.model = model
         self.gradient_clip = gradient_clip
-        self.quantum_params = [
-            m.weights for m in model.modules() if isinstance(m, QuantumLayer) and m.weights.requires_grad
-        ]
-        q_ids = {id(p) for p in self.quantum_params}
+        seen_q: set[int] = set()
+        self.quantum_params = []
+        for m in model.modules():
+            if isinstance(m, QuantumLayer) and m.weights.requires_grad and id(m.weights) not in seen_q:
+                seen_q.add(id(m.weights))
+                self.quantum_params.append(m.weights)
+        q_ids = seen_q
         self.classical_params = [
             p for p in model.parameters() if p.requires_grad and id(p) not in q_ids
         ]
@@ -228,7 +257,7 @@ class HybridOptimizer:
     def zero_grad(self) -> None:
         self.inner.zero_grad(set_to_none=True)
 
-    def step(self) -> dict[str, Any]:
+    def step(self, *, scaler: torch.amp.GradScaler | None = None) -> dict[str, Any]:
         c_grads = [p.grad.detach().cpu().reshape(-1).double() for p in self.classical_params if p.grad is not None]
         c_norm = float(torch.linalg.vector_norm(torch.cat(c_grads)).item()) if c_grads else 0.0
         bp = self.bp_monitor.update(self.quantum_params)
@@ -238,12 +267,16 @@ class HybridOptimizer:
             if all_params:
                 torch.nn.utils.clip_grad_norm_(all_params, self.gradient_clip)
 
-        self.inner.step()
+        if scaler is not None:
+            scaler.step(self.inner)
+        else:
+            self.inner.step()
         return {
-            "classical_grad_norm": c_norm if math.isfinite(c_norm) else 0.0,
+            "classical_grad_norm": c_norm,
             "quantum_grad_norm": bp["norm"],
             "quantum_grad_variance": bp["variance"],
             "barren_plateau_warning": bp["warning"],
+            "has_nonfinite_grad": (not math.isfinite(c_norm)) or (not math.isfinite(bp["norm"])),
         }
 
     def state_dict(self) -> dict[str, Any]:

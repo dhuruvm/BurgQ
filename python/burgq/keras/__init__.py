@@ -37,6 +37,8 @@ def build_keras_quantum_layer(
         from burgq.layers.quantum import QuantumLayer
 
         q_mod = QuantumLayer(qubits=qubits, circuit=circuit, n_layers=n_layers, backend=backend, seed=seed)
+        if hasattr(keras.layers, "TorchModuleWrapper"):
+            return keras.layers.TorchModuleWrapper(q_mod)
 
         class _TorchBackedKerasQuantum(keras.layers.Layer):
             def __init__(self) -> None:
@@ -88,26 +90,37 @@ def build_keras_quantum_layer(
                 super().build(None)
 
             def call(self, inputs: Any) -> Any:
+                orig_dtype = inputs.dtype
+                in_shape = tf.shape(inputs)
+                last_dim = inputs.shape[-1] if inputs.shape[-1] is not None else in_shape[-1]
+                x_flat = tf.reshape(inputs, (-1, last_dim))
+
                 @tf.custom_gradient
                 def _op(x_tf: Any, w_tf: Any) -> Any:
                     def _fwd(xn: np.ndarray, wn: np.ndarray) -> np.ndarray:
+                        bsz = int(xn.shape[0])
+                        if bsz == 0:
+                            return np.empty((0, spec.num_observables), dtype=np.float64)
                         x64 = np.ascontiguousarray(xn, dtype=np.float64)
                         w64 = np.ascontiguousarray(wn, dtype=np.float64)
                         raw, _ = _burgq_core.run_batch_forward_bytes(
-                            spec, x64.tobytes(), int(x64.shape[0]), w64.tobytes(), shots=None, noise=None, seed=seed
+                            spec, x64.tobytes(), bsz, w64.tobytes(), shots=None, noise=None, seed=seed
                         )
-                        return np.frombuffer(raw, dtype=np.float64).reshape(x64.shape[0], spec.num_observables).copy()
+                        return np.frombuffer(raw, dtype=np.float64).reshape(bsz, spec.num_observables).copy()
 
                     y = tf.numpy_function(_fwd, [x_tf, w_tf], tf.float64)
-                    y.set_shape([inputs.shape[0], spec.num_observables])
+                    y.set_shape([x_tf.shape[0], spec.num_observables])
 
                     def _grad(dy: Any) -> tuple[Any, Any]:
                         def _bwd(xn: np.ndarray, wn: np.ndarray, gon: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+                            bsz = int(xn.shape[0])
+                            if bsz == 0:
+                                return np.empty(xn.shape, dtype=np.float64), np.zeros(wn.shape, dtype=np.float64)
                             x64 = np.ascontiguousarray(xn, dtype=np.float64)
                             w64 = np.ascontiguousarray(wn, dtype=np.float64)
                             go64 = np.ascontiguousarray(gon, dtype=np.float64)
                             gw_b, gx_b, _ = _burgq_core.run_batch_vjp_bytes(
-                                spec, x64.tobytes(), int(x64.shape[0]), w64.tobytes(), go64.tobytes(),
+                                spec, x64.tobytes(), bsz, w64.tobytes(), go64.tobytes(),
                                 method="adjoint", compute_input_grad=True, shots=None, noise=None, seed=seed,
                             )
                             gw = np.frombuffer(gw_b, dtype=np.float64).copy()
@@ -121,7 +134,9 @@ def build_keras_quantum_layer(
 
                     return y, _grad
 
-                return _op(tf.cast(inputs, tf.float64), tf.cast(self.q_weights, tf.float64))
+                y_flat = _op(tf.cast(x_flat, tf.float64), tf.cast(self.q_weights, tf.float64))
+                out_shape = tf.concat([in_shape[:-1], [spec.num_observables]], axis=0)
+                return tf.cast(tf.reshape(y_flat, out_shape), orig_dtype)
 
         return _TfBackedKerasQuantum()
 

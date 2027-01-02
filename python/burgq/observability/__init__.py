@@ -4,11 +4,28 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
+import re
 import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+
+
+def _sanitize_prom_name(name: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_:]", "_", str(name))
+    if not cleaned or cleaned[0].isdigit():
+        cleaned = f"m_{cleaned}"
+    return cleaned
+
+
+def _format_prom_value(val: float) -> str:
+    if math.isnan(val):
+        return "NaN"
+    if math.isinf(val):
+        return "+Inf" if val > 0 else "-Inf"
+    return repr(float(val))
 
 
 class MetricsRegistry:
@@ -23,14 +40,16 @@ class MetricsRegistry:
             self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
 
     def set_gauge(self, name: str, value: float) -> None:
+        val = float(value)
         with self._lock:
-            self._gauges[name] = float(value)
-        self._emit(name, float(value), "gauge")
+            self._gauges[name] = val
+            self._emit(name, val, "gauge")
 
     def inc_counter(self, name: str, delta: float = 1.0) -> None:
         with self._lock:
-            self._counters[name] = self._counters.get(name, 0.0) + float(delta)
-        self._emit(name, self._counters[name], "counter")
+            val = self._counters.get(name, 0.0) + float(delta)
+            self._counters[name] = val
+            self._emit(name, val, "counter")
 
     def _emit(self, name: str, value: float, kind: str) -> None:
         if self.jsonl_path is None:
@@ -42,13 +61,24 @@ class MetricsRegistry:
     def render_prometheus(self) -> str:
         """Render all recorded metrics in Prometheus text exposition format 0.0.4."""
         lines: list[str] = []
+        emitted: set[str] = set()
         with self._lock:
             for k, v in sorted(self._gauges.items()):
-                lines.append(f"# TYPE burgq_{k} gauge")
-                lines.append(f"burgq_{k} {v}")
+                metric_name = f"burgq_{_sanitize_prom_name(k)}"
+                if metric_name in emitted:
+                    continue
+                emitted.add(metric_name)
+                lines.append(f"# TYPE {metric_name} gauge")
+                lines.append(f"{metric_name} {_format_prom_value(v)}")
             for k, v in sorted(self._counters.items()):
-                lines.append(f"# TYPE burgq_{k} counter")
-                lines.append(f"burgq_{k} {v}")
+                metric_name = f"burgq_{_sanitize_prom_name(k)}"
+                if metric_name in emitted:
+                    metric_name = f"{metric_name}_counter"
+                if metric_name in emitted:
+                    continue
+                emitted.add(metric_name)
+                lines.append(f"# TYPE {metric_name} counter")
+                lines.append(f"{metric_name} {_format_prom_value(v)}")
         return "\n".join(lines) + ("\n" if lines else "")
 
 

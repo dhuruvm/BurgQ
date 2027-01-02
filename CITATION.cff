@@ -5,8 +5,8 @@ type: software
 authors:
   - name: "Obscuro Studio"
     alias: "Obscuro-Studio"
-version: "3.0.2"
-date-released: "2027-01-01"
+version: "3.1.0"
+date-released: "2027-01-02"
 license: MIT
 repository-code: "https://github.com/Obscuro-Studio/BurgQ"
 url: "https://github.com/Obscuro-Studio/BurgQ"

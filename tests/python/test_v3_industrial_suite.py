@@ -62,7 +62,7 @@ from burgq.vlm import BurgQOmniVLM, MirageVisionTower, PixelUnshuffleProjector, 
 
 def test_v3_rust_core_13_crates_and_openqasm3_roundtrip() -> None:
     info = _burgq_core.rust_core_info()
-    assert info["crate_version"].startswith("3.0.")
+    assert info["crate_version"].startswith("3.")
     assert int(info["crate_count"]) == 13
     assert int(info["max_mps_qubits"]) == 256
     assert int(info["max_clifford_qubits"]) == 4096
@@ -109,7 +109,7 @@ def test_v3_mps_mixed_canonical_and_qec_syndromes() -> None:
     dets_s, logs_s = sample_syndromes("rotated_surface", 3, rounds=2, phys_error_rate=0.02, shots=256, seed=7)
     assert dets_s.shape[0] == 256 and logs_s.shape[0] == 256 and dets_s.shape[1] > 0
     dets_b, logs_b = sample_syndromes("bivariate_bicycle_qldpc", 72, rounds=2, phys_error_rate=0.01, shots=128, seed=11)
-    assert dets_b.shape[0] == 128 and logs_b.shape == (128, 12)
+    assert dets_b.shape[0] == 128 and logs_b.shape == (128, 24)
 
     # End-to-end neural QEC decoder training
     rep = train_qec_decoder("rotated_surface", 3, rounds=1, train_shots=512, val_shots=128, epochs=2, device="cpu", seed=3)
@@ -164,7 +164,7 @@ def test_v3_bqckpt03_ed25519_and_streaming_gguf_k_quants(tmp_path: Path) -> None
         load_checkpoint_v3(ckpt_p, m2, expected_pubkey_hex=wrong_vk)
 
     # Streaming GGUF v3 across ALL 6 GGML formats (f32, f16, q8_0, q6_k, q5_k_m, q4_k_m)
-    big_w = torch.randn(16, 64)
+    big_w = torch.randn(16, 256)
     sizes: dict[str, int] = {}
     for q in ("f32", "f16", "q8_0", "q6_k", "q5_k_m", "q4_k_m"):
         gp = tmp_path / f"t_{q}.gguf"
@@ -322,7 +322,7 @@ def test_v3_vlm_agents_verifiers_and_hardened_serve(tmp_path: Path) -> None:
     start_background_server(srv)
     try:
         with urllib.request.urlopen(f"{url}/healthz", timeout=5) as r:
-            assert json.loads(r.read())["version"].startswith("3.0.")
+            assert json.loads(r.read())["version"].startswith("3.")
         req_unauth = urllib.request.Request(
             f"{url}/v1/chat/completions",
             data=json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2}).encode(),
@@ -341,7 +341,11 @@ def test_v3_vlm_agents_verifiers_and_hardened_serve(tmp_path: Path) -> None:
             sse_body = r.read().decode("utf-8")
             assert "data: [DONE]" in sse_body
 
-        with urllib.request.urlopen(f"{url}/metrics", timeout=5) as r:
+        req_metrics = urllib.request.Request(
+            f"{url}/metrics",
+            headers={"Authorization": "Bearer secret-k"},
+        )
+        with urllib.request.urlopen(req_metrics, timeout=5) as r:
             m_txt = r.read().decode("utf-8")
             assert "burgq_chat_requests_total" in m_txt
     finally:

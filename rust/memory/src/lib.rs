@@ -315,6 +315,9 @@ pub fn with_single_scratch_buffer<R, F>(num_qubits: usize, f: F) -> Result<R, Bu
 where
     F: FnOnce(&mut Vec<Complex64>) -> Result<R, BurgQCoreError>,
 {
+    if num_qubits == 0 || num_qubits > burgq_core::MAX_SIMULATOR_QUBITS {
+        return Err(BurgQCoreError::InvalidQubitCount(num_qubits));
+    }
     let dim = 1usize << num_qubits;
     let total_bytes = estimate_state_bytes(num_qubits, false);
     let _guard = BudgetGuard::try_reserve(total_bytes)?;
@@ -346,6 +349,9 @@ pub fn with_scratch_buffers<R, F>(num_qubits: usize, f: F) -> Result<R, BurgQCor
 where
     F: FnOnce(&mut Vec<Complex64>, &mut Vec<Complex64>, &mut Vec<Complex64>, &mut Vec<Complex64>) -> Result<R, BurgQCoreError>,
 {
+    if num_qubits == 0 || num_qubits > burgq_core::MAX_SIMULATOR_QUBITS {
+        return Err(BurgQCoreError::InvalidQubitCount(num_qubits));
+    }
     let dim = 1usize << num_qubits;
     let total_bytes = estimate_state_bytes(num_qubits, false).saturating_mul(4);
     let _guard = BudgetGuard::try_reserve(total_bytes)?;
@@ -577,7 +583,7 @@ struct OrderedCand {
 
 impl PartialEq for OrderedCand {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.score == other.score
+        self.id == other.id && self.score.to_bits() == other.score.to_bits()
     }
 }
 impl Eq for OrderedCand {}
@@ -589,8 +595,7 @@ impl PartialOrd for OrderedCand {
 impl Ord for OrderedCand {
     fn cmp(&self, other: &Self) -> Ordering {
         self.score
-            .partial_cmp(&other.score)
-            .unwrap_or(Ordering::Equal)
+            .total_cmp(&other.score)
             .then_with(|| self.id.cmp(&other.id))
     }
 }
@@ -741,6 +746,11 @@ impl HnswIndex {
                 vec.len()
             )));
         }
+        if vec.iter().any(|v| !v.is_finite()) {
+            return Err(BurgQCoreError::NonFiniteValue {
+                context: "HnswIndex::insert".into(),
+            });
+        }
         let id = self.levels.len();
         let norm_sq: f32 = vec.iter().map(|x| x * x).sum();
         let inv = if norm_sq > 1e-12 {
@@ -827,12 +837,27 @@ impl HnswIndex {
         n_queries: usize,
         top_k: usize,
         ef_search: usize,
-    ) -> (Vec<u32>, Vec<f32>) {
+    ) -> Result<(Vec<u32>, Vec<f32>), BurgQCoreError> {
         use rayon::prelude::*;
+        let expected_len = n_queries.checked_mul(self.dim).ok_or_else(|| {
+            BurgQCoreError::ShapeMismatch("HNSW search_batch n_queries * dim overflow".into())
+        })?;
+        if queries_flat.len() != expected_len {
+            return Err(BurgQCoreError::ShapeMismatch(format!(
+                "HNSW search_batch length {} != n_queries ({n_queries}) * dim ({})",
+                queries_flat.len(),
+                self.dim
+            )));
+        }
+        if queries_flat.iter().any(|v| !v.is_finite()) {
+            return Err(BurgQCoreError::NonFiniteValue {
+                context: "HnswIndex::search_batch".into(),
+            });
+        }
         let n_items = self.len();
         let k = top_k.min(n_items);
         if n_queries == 0 || k == 0 || self.entry_point.is_none() {
-            return (Vec::new(), Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let ep = self.entry_point.unwrap();
         let ef = ef_search.max(k * 2);
@@ -860,7 +885,7 @@ impl HnswIndex {
             out_idx.extend(i);
             out_sc.extend(s);
         }
-        (out_idx, out_sc)
+        Ok((out_idx, out_sc))
     }
 }
 
@@ -955,10 +980,13 @@ mod tests {
         assert_eq!(idx.len(), n);
 
         // Query with exact stored vectors -> must return self with score ~1.0
-        let (ids, scores) = idx.search_batch(&keys[..5 * dim], 5, 1, 64);
+        let (ids, scores) = idx.search_batch(&keys[..5 * dim], 5, 1, 64).unwrap();
         for qi in 0..5 {
             assert_eq!(ids[qi], qi as u32);
             assert!(scores[qi] > 0.999);
         }
+        // Reject malformed shape & NaN
+        assert!(idx.search_batch(&keys[..dim - 1], 1, 1, 16).is_err());
+        assert!(idx.insert(&vec![f32::NAN; dim]).is_err());
     }
 }

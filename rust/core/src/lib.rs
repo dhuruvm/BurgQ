@@ -695,6 +695,38 @@ pub enum GradientMethod {
     },
 }
 
+impl GradientMethod {
+    pub fn validate(&self) -> Result<(), BurgQCoreError> {
+        match *self {
+            GradientMethod::Adjoint | GradientMethod::ParameterShift => Ok(()),
+            GradientMethod::Spsa {
+                perturbation,
+                num_samples,
+            } => {
+                if !perturbation.is_finite() || perturbation <= 0.0 {
+                    return Err(BurgQCoreError::IncompatibleConfiguration(format!(
+                        "SPSA perturbation must be finite and > 0.0, got {perturbation}"
+                    )));
+                }
+                if num_samples == 0 {
+                    return Err(BurgQCoreError::IncompatibleConfiguration(
+                        "SPSA num_samples must be >= 1".into(),
+                    ));
+                }
+                Ok(())
+            }
+            GradientMethod::FiniteDiff { epsilon } => {
+                if !epsilon.is_finite() || epsilon <= 0.0 {
+                    return Err(BurgQCoreError::IncompatibleConfiguration(format!(
+                        "FiniteDiff epsilon must be finite and > 0.0, got {epsilon}"
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Complete parameterized circuit specification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CircuitSpec {
@@ -724,12 +756,19 @@ impl CircuitSpec {
                         context: format!("observable '{}' coefficient", obs.name),
                     });
                 }
+                let mut seen_qubits = BTreeSet::new();
                 for &(q, _) in &term.ops {
                     if q >= self.num_qubits {
                         return Err(BurgQCoreError::QubitOutOfBounds {
                             index: q,
                             num_qubits: self.num_qubits,
                         });
+                    }
+                    if !seen_qubits.insert(q) {
+                        return Err(BurgQCoreError::IncompatibleConfiguration(format!(
+                            "Observable '{}' contains duplicate Pauli operator on qubit {q}",
+                            obs.name
+                        )));
                     }
                 }
             }

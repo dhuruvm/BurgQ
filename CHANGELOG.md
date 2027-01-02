@@ -2,6 +2,33 @@
 
 All notable changes to **BURG Q** are documented in this file. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [3.1.0] — 2027-01-02 (Long-Term Support — Red-Team Hardened LTS)
+
+See [Red-Team Diagnostic & LTS Remediation Report](docs/BURG_Q_RED_TEAM_DIAGNOSTIC_AND_LTS_REPORT.md) and [LTS Support Policy](docs/LTS_SUPPORT_POLICY.md) for the complete 79-finding security, mathematical, numerical, ML, Q#, backend, packaging, and CI remediation audit.
+
+### Security & Integrity Fixes
+- **Eliminated `sympy.sympify` RCE (`SEC-01`):** Replaced `sympy.sympify()` in `burgq.verifiers.MathVerifier` with a bounded recursive AST + LaTeX arithmetic evaluator and balanced `\boxed{...}` extractor.
+- **Hardened `SandboxedPythonVerifier` (`SEC-02`):** Isolated temp-directory execution, `__future__`-safe wrapper, `sys.meta_path` import blocklist, `os.*` process-exec blockers, 64 KiB output cap, full process-tree kill on timeout, and POSIX `RLIMIT_AS`/`RLIMIT_CPU`.
+- **Hardened `ObscuraBrowserEnv` (`SEC-03`):** Blocked private/loopback/link-local SSRF targets, enforced `http`/`https` schemes, blocked leading-`-` flag injection, bounded action history, and validated viewport bounds.
+- **Hardened OpenAI Server (`burgq.serve`):** Enforced socket timeouts (`408`), bounded concurrency (`503`), LRU rate limiting before auth on `GET` & `POST`, rejected empty `api_key`, gated `/metrics` behind Bearer auth, validated JSON/messages/temperature/`max_tokens`, and removed traceback leakage on `500`.
+- **Authenticated `BQCKPT03` Prefix & Safe Streaming Load (`RS-01`, `RS-02`):** Added `FLAG_PREFIX_AUTH` authenticating `prefix[0..24]`, forced full-payload SHA-256 verification whenever `expected_pubkey_hex` or `FLAG_ED25519_SIGNED` is present, replaced `unsafe memmap2::Mmap` double-open with single-FD streaming reads, rejected `BQCKPT01` when a pubkey is supplied, and enforced tensor bounds/shape checks on both model and optimizer state dicts.
+- **Safe CLI Benchmark & Export:** Removed untrusted CWD script auto-execution in `burgq benchmark`, added bounds-checked non-overlapping `load_safetensors` with 100 MiB header cap + BF16 support, and atomic `NamedTemporaryFile` writes.
+
+### Mathematical, Quantum & Rust Core Fixes (All 13 Crates)
+- **Exact `SU(2)` Euler ZYZ Decomposition (`RS-03`):** Fixed `decompose_zyz` angle/phase formula (`compiler/passes/mod.rs`) to exact unit fidelity on arbitrary single-qubit unitaries and bounded SABRE/folding against DoS/overflow.
+- **Exact Bivariate Bicycle qLDPC Logical Operators (`RS-04`):** Replaced heuristic logical rows in `rust/clifford` with an exact GF(2) CSS nullspace + symplectic Gram-Schmidt solver yielding all 24 orthogonal logical observables (`12 X + 12 Z`, `H_X L_Z^T = 0`, `H_Z L_X^T = 0`, `L_X L_Z^T = I_12`) for `[[72, 12, 6]]` and `[[144, 12, 12]]`, and fixed the depolarizing channel (`p/3` per Pauli).
+- **Exact 2-Pass Thin MGS QR (`RS-05`):** Rewrote `thin_qr_mgs` in `rust/mps` as pure left-looking 2-pass MGS and validated circuits/methods/grad outputs across `rust/mps`, `rust/gpu`, `rust/runtime`, `rust/memory`, `rust/core`, `rust/graph`, and `rust/bindings`.
+- **IEEE-754 `f16` Overflow & GGML Quantizer Hardening (`RS-06`):** Fixed `f32_to_f16_bits` overflow to `±Inf` (`0x7C00`), rejected non-finite weights, and prevented `f16` scale underflow in `Q4_K`/`Q5_K`/`Q6_K`.
+- **Compiler Parser & IR Escaping (`RS-07`):** Fixed left-associative `AngleParser` (rejecting division by zero), OpenQASM 3 `;` statement splitting and array parameters, duplicate-qubit Pauli term validation, and MLIR/QIR string/comment escaping.
+- **Exact 16-Element CNOT Pauli Twirling Group (`ML-01`):** Completed the exact 16-pair CNOT Pauli conjugation table in `burgq.mitigation` (fixing `("Y", "Y", "X", "Z")`).
+
+### ML, Models, Backends, Packaging & CI Fixes
+- **Eliminated `site-packages/qsharp/` Namespace Shadowing (`PKG-01`):** Moved packaged Q# sources inside `burgq/_qsharp/`, removed top-level `qsharp/**/*` from wheel includes, hardened `QSharpBackend._import_qsharp()`, and guarded Q# `Circuits.qs` / `Measurements.qs`.
+- **100% Bare Torch-Free CLI & `RustMPSBackend` (`CLI-01`):** Moved `RustMPSBackend` into `burgq.backends.simulator` and lazy-loaded PyTorch symbols in `burgq.memory` and `burgq.training` so `burgq doctor`, `info`, `memory`, `simulate --backend mps_simulator`, `inspect-checkpoint`, and `export --format mlir|openqasm3` run with zero PyTorch installed.
+- **IBM `EstimatorV2` `(B, 1, P)` Broadcasting & Shared-Param VJP (`HW-01`), Structural `HardwareTwin` Cache (`HW-02`), and Leak-Free SQLite WAL `JobLedger`:** Fixed `(B, 1, P)` PUB broadcasting, signed `delta / scale` & shared-parameter fallback, `blake2b(BHIR)` route cache key, and `contextmanager`-closed SQLite connections.
+- **ML & Long-Context Correctness:** Fixed `QuantumLayer` WeakValueDictionary leak + empty-batch + mitigator `backprop` guard, `AMPOrchestrator` fp16 master promotion, `LongContextQuantumTransformer` causal mask + residual routing + fp32 triangular solve, `FastQuantumModel` KV-cache multi-token offset causal mask + `doc_ids` into `gdn2`, `BurgQOmniVLM` image-pad label masking + `generate()`, `DPO`/`ORPO`/`GRPO`/`GSPO` visual-prefix alignment & numerical stability, `upcycle` `gdn2`/QK-norm/tied-head parity, `export_llama_gguf` real mixed-precision `Q4_K_M`/`Q5_K_M`, and JAX/Keras dtype & weight registration.
+- **CI & Release Hardening:** Added `bare-wheel-smoke` jobs (Linux + Windows, Torch-free) verifying wheel layout and CLI before GitHub Release & PyPI publication, least-privilege per-job permissions, `Swatinem/rust-cache@v2`, and SLSA provenance attestations on both wheels and sdist.
+
 ## [3.0.2] — 2027-01-01
 
 ### Fixed

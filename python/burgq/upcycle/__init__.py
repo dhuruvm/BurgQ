@@ -50,9 +50,19 @@ def upcycle_width_hyperclone(
         raise TypeError("upcycle_width_hyperclone expects a BurgQCausalLM instance.")
     old_cfg = model.config
     new_d = int(target_hidden)
+    old_head_dim = max(1, old_cfg.hidden_size // max(1, old_cfg.num_attention_heads))
     new_ff = int(target_intermediate if target_intermediate is not None else max(old_cfg.intermediate_size, new_d * 2))
-    new_h = int(target_heads if target_heads is not None else old_cfg.num_attention_heads)
-    new_kv = int(target_kv_heads if target_kv_heads is not None else old_cfg.num_key_value_heads)
+    if target_heads is not None:
+        new_h = int(target_heads)
+    elif new_d % old_head_dim == 0:
+        new_h = new_d // old_head_dim
+    else:
+        new_h = int(old_cfg.num_attention_heads)
+    if target_kv_heads is not None:
+        new_kv = int(target_kv_heads)
+    else:
+        gqa_ratio = max(1, old_cfg.num_attention_heads // max(1, old_cfg.num_key_value_heads))
+        new_kv = max(1, new_h // gqa_ratio) if (new_h % gqa_ratio == 0) else min(new_h, int(old_cfg.num_key_value_heads))
     old_dev = next(model.parameters()).device
     old_dt = next(model.parameters()).dtype
 
@@ -66,11 +76,14 @@ def upcycle_width_hyperclone(
         max_position_embeddings=old_cfg.max_position_embeddings,
         rms_norm_eps=old_cfg.rms_norm_eps,
         rope_theta=old_cfg.rope_theta,
+        rope_scaling_factor=getattr(old_cfg, "rope_scaling_factor", 1.0),
+        qk_norm=getattr(old_cfg, "qk_norm", False),
         tie_word_embeddings=old_cfg.tie_word_embeddings,
         use_chunked_ce=old_cfg.use_chunked_ce,
         ce_chunk_size=old_cfg.ce_chunk_size,
         gradient_checkpointing=old_cfg.gradient_checkpointing,
         layer_types=old_cfg.layer_types,
+        gdn2_chunk_size=getattr(old_cfg, "gdn2_chunk_size", 32),
     )
     gen = torch.Generator().manual_seed(seed)
     new_model = BurgQCausalLM(new_cfg).to(device=old_dev, dtype=old_dt)
@@ -80,7 +93,9 @@ def upcycle_width_hyperclone(
         new_model.embed_tokens.weight.copy_(
             model.embed_tokens.weight.repeat(1, rep_e)[:, :new_d].to(dtype=old_dt, device=old_dev)
         )
-        new_model.norm.weight.copy_(model.norm.weight.repeat(rep_e)[:new_d])
+        # When embeddings & lm_head are tied, scaling final norm by old_d / new_d preserves exact logits!
+        norm_scale = (old_cfg.hidden_size / max(1, new_d)) if new_cfg.tie_word_embeddings else 1.0
+        new_model.norm.weight.copy_(model.norm.weight.repeat(rep_e)[:new_d] * norm_scale)
         if not new_cfg.tie_word_embeddings:
             new_model.lm_head.weight.copy_(
                 _tile_weight(model.lm_head.weight, old_cfg.vocab_size, new_d, scale_in=True, snr_db=snr_db, gen=gen)
@@ -98,6 +113,32 @@ def upcycle_width_hyperclone(
                     op = getattr(ol.self_attn, proj_name).weight
                     np_w = getattr(nl.self_attn, proj_name).weight
                     np_w.copy_(_tile_weight(op, np_w.shape[0], np_w.shape[1], scale_in=True, snr_db=snr_db, gen=gen))
+                if getattr(ol.self_attn, "use_qk_norm", False) and getattr(nl.self_attn, "use_qk_norm", False):
+                    for n_name in ("q_norm", "k_norm"):
+                        ow = getattr(ol.self_attn, n_name).weight
+                        nw = getattr(nl.self_attn, n_name).weight
+                        rep_n = math.ceil(nw.shape[0] / ow.shape[0])
+                        nw.copy_(ow.repeat(rep_n)[: nw.shape[0]])
+            # Gated DeltaNet-2 (if GDN-2 block)
+            if hasattr(ol, "gdn2") and hasattr(nl, "gdn2"):
+                for proj_name in ("q_proj", "k_proj", "v_proj", "g_proj", "a_proj", "b_proj", "o_proj"):
+                    o_lin = getattr(ol.gdn2, proj_name)
+                    n_lin = getattr(nl.gdn2, proj_name)
+                    n_lin.weight.copy_(
+                        _tile_weight(o_lin.weight, n_lin.weight.shape[0], n_lin.weight.shape[1], scale_in=True, snr_db=snr_db, gen=gen)
+                    )
+                    if o_lin.bias is not None and n_lin.bias is not None:
+                        rep_b = math.ceil(n_lin.bias.shape[0] / o_lin.bias.shape[0])
+                        n_lin.bias.copy_(o_lin.bias.repeat(rep_b)[: n_lin.bias.shape[0]])
+                # Tile depthwise short_conv per Q/K/V channel group
+                oc_w = ol.gdn2.short_conv.weight.view(3, old_cfg.hidden_size, 1, ol.gdn2.conv_kernel)
+                nc_w = oc_w.repeat(1, rep_e, 1, 1)[:, :new_d, :, :].reshape_as(nl.gdn2.short_conv.weight)
+                nl.gdn2.short_conv.weight.copy_(nc_w)
+                if ol.gdn2.short_conv.bias is not None and nl.gdn2.short_conv.bias is not None:
+                    oc_b = ol.gdn2.short_conv.bias.view(3, old_cfg.hidden_size)
+                    nl.gdn2.short_conv.bias.copy_(oc_b.repeat(1, rep_e)[:, :new_d].reshape_as(nl.gdn2.short_conv.bias))
+                rep_on = math.ceil(nl.gdn2.out_norm.weight.shape[0] / ol.gdn2.out_norm.weight.shape[0])
+                nl.gdn2.out_norm.weight.copy_(ol.gdn2.out_norm.weight.repeat(rep_on)[: nl.gdn2.out_norm.weight.shape[0]])
     return new_model
 
 
@@ -114,6 +155,8 @@ def upcycle_depth_llamapro(
         raise TypeError("upcycle_depth_llamapro expects a BurgQCausalLM instance.")
     old_n = len(model.layers)
     new_n = int(target_layers)
+    if old_n == 0:
+        raise ValueError("Cannot depth-upcycle a model with 0 layers.")
     if new_n < old_n:
         raise ValueError(f"target_layers ({new_n}) must be >= current layers ({old_n}).")
     if new_n == old_n:
@@ -159,9 +202,9 @@ def expand_tokenizer_and_embeddings(
     target_vocab_size: int | None = None,
     special_tokens: Sequence[str] = (
         "<|think|>",
-        "</think|>",
+        "<|/think|>",
         "<|tool_call|>",
-        "</tool_call|>",
+        "<|/tool_call|>",
         "<|vision_start|>",
         "<|image_pad|>",
         "<|vision_end|>",
@@ -197,7 +240,10 @@ def expand_tokenizer_and_embeddings(
     model.embed_tokens = new_emb  # type: ignore[assignment]
     if hasattr(model, "lm_head"):
         old_head = model.lm_head.weight.detach()  # type: ignore[union-attr]
-        new_head = nn.Linear(d, new_v, bias=False, device=old_head.device, dtype=old_head.dtype)
+        old_bias = getattr(model.lm_head, "bias", None)
+        new_head = nn.Linear(
+            d, new_v, bias=(old_bias is not None), device=old_head.device, dtype=old_head.dtype
+        )
         tied = getattr(getattr(model, "config", None), "tie_word_embeddings", True)
         if tied:
             new_head.weight = new_emb.weight
@@ -205,6 +251,10 @@ def expand_tokenizer_and_embeddings(
             with torch.no_grad():
                 new_head.weight[:old_v].copy_(old_head)
                 new_head.weight[old_v:].copy_(new_emb.weight[old_v:])
+        if old_bias is not None and new_head.bias is not None:
+            with torch.no_grad():
+                new_head.bias.zero_()
+                new_head.bias[:old_v].copy_(old_bias.detach())
         model.lm_head = new_head  # type: ignore[assignment]
     if hasattr(model, "config"):
         model.config.vocab_size = new_v

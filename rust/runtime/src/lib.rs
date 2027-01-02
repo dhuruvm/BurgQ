@@ -78,12 +78,27 @@ pub fn execute_batch_vjp(
     seed: u64,
 ) -> Result<BatchVjpOutput, BurgQCoreError> {
     circuit.validate()?;
+    method.validate()?;
     if batch_inputs.len() != grad_outputs.len() {
         return Err(BurgQCoreError::ShapeMismatch(format!(
             "batch_inputs len ({}) != grad_outputs len ({})",
             batch_inputs.len(),
             grad_outputs.len()
         )));
+    }
+    for (bi, go) in grad_outputs.iter().enumerate() {
+        if go.len() != circuit.observables.len() {
+            return Err(BurgQCoreError::ShapeMismatch(format!(
+                "grad_outputs[{bi}] len ({}) != num_observables ({})",
+                go.len(),
+                circuit.observables.len()
+            )));
+        }
+        if go.iter().any(|v| !v.is_finite()) {
+            return Err(BurgQCoreError::NonFiniteValue {
+                context: format!("grad_outputs[{bi}]"),
+            });
+        }
     }
     let active_noise = noise.filter(|n| n.is_active());
     if let Some(n) = active_noise {
@@ -250,6 +265,9 @@ pub fn compute_jacobian(
     noise: Option<&NoiseConfig>,
     seed: u64,
 ) -> Result<JacobianOutput, BurgQCoreError> {
+    circuit.validate()?;
+    circuit.validate_params(inputs, weights)?;
+    method.validate()?;
     let m = circuit.observables.len();
     let mut j_w = Vec::with_capacity(m);
     let mut j_x = Vec::with_capacity(m);
@@ -445,6 +463,9 @@ fn fubini_study_single(
     weights: &[f64],
     full_matrix: bool,
 ) -> Result<Vec<Vec<f64>>, BurgQCoreError> {
+    if circuit.num_qubits == 0 || circuit.num_qubits > burgq_core::MAX_SIMULATOR_QUBITS {
+        return Err(BurgQCoreError::InvalidQubitCount(circuit.num_qubits));
+    }
     circuit.validate_params(inputs, weights)?;
     let p = circuit.num_weights;
     let dim = 1usize << circuit.num_qubits;
@@ -552,6 +573,9 @@ fn fubini_study_block_single(
     weights: &[f64],
     block_size: usize,
 ) -> Result<Vec<Vec<f64>>, BurgQCoreError> {
+    if circuit.num_qubits == 0 || circuit.num_qubits > burgq_core::MAX_SIMULATOR_QUBITS {
+        return Err(BurgQCoreError::InvalidQubitCount(circuit.num_qubits));
+    }
     circuit.validate_params(inputs, weights)?;
     let p = circuit.num_weights;
     let mut mat = vec![vec![0.0f64; p]; p];
@@ -614,6 +638,7 @@ fn parameter_shift_vjp_single(
     noise: Option<&NoiseConfig>,
     seed: u64,
 ) -> Result<(Vec<f64>, Vec<f64>, usize), BurgQCoreError> {
+    circuit.validate_params(inputs, weights)?;
     let mut grad_w = vec![0.0f64; circuit.num_weights];
     let mut grad_x = vec![0.0f64; circuit.num_inputs];
     let mut eval_count = 0usize;
@@ -694,6 +719,7 @@ fn finite_diff_vjp_single(
     noise: Option<&NoiseConfig>,
     seed: u64,
 ) -> Result<(Vec<f64>, Vec<f64>, usize), BurgQCoreError> {
+    circuit.validate_params(inputs, weights)?;
     let mut grad_w = vec![0.0f64; circuit.num_weights];
     let mut grad_x = vec![0.0f64; circuit.num_inputs];
     let mut eval_count = 0usize;
@@ -771,6 +797,7 @@ fn spsa_vjp_single(
     noise: Option<&NoiseConfig>,
     seed: u64,
 ) -> Result<(Vec<f64>, Vec<f64>, usize), BurgQCoreError> {
+    circuit.validate_params(inputs, weights)?;
     let mut grad_w = vec![0.0f64; circuit.num_weights];
     let mut grad_x = vec![0.0f64; circuit.num_inputs];
     let mut rng = ChaCha8Rng::seed_from_u64(seed);

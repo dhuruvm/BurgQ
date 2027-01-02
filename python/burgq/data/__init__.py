@@ -22,6 +22,10 @@ except ImportError:
 def _stratified_split(
     X: np.ndarray, y: np.ndarray, test_size: float, seed: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    if not (0.0 < float(test_size) < 1.0):
+        raise ValueError(f"test_size must be strictly in (0, 1), got {test_size}")
+    if len(X) < 2:
+        raise ValueError(f"Cannot split dataset with fewer than 2 samples (got {len(X)})")
     if _HAS_SKLEARN:
         return _sk_split(X, y, test_size=test_size, random_state=seed, stratify=y)
     rng = np.random.default_rng(seed)
@@ -30,7 +34,7 @@ def _stratified_split(
     for cls in np.unique(y):
         idx = np.where(y == cls)[0].copy()
         rng.shuffle(idx)
-        n_test = max(1, int(round(len(idx) * test_size)))
+        n_test = min(max(0, len(idx) - 1), max(1, int(round(len(idx) * test_size))))
         test_idx.extend(idx[:n_test].tolist())
         train_idx.extend(idx[n_test:].tolist())
     rng.shuffle(train_idx)
@@ -55,6 +59,8 @@ def make_quantum_moons(
     seed: int = 42,
 ) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
     """Generate two-moons binary classification features scaled cleanly into [-pi, pi]."""
+    if n_samples < 4:
+        raise ValueError(f"n_samples must be >= 4, got {n_samples}")
     if _HAS_SKLEARN:
         X, y = _sk_make_moons(n_samples=n_samples, noise=noise, random_state=seed)
     else:
@@ -83,6 +89,10 @@ def make_parity_dataset(
     seed: int = 42,
 ) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
     """Generate continuous noisy n-bit XOR parity dataset where entanglement is advantageous."""
+    if n_bits < 1:
+        raise ValueError(f"n_bits must be >= 1, got {n_bits}")
+    if n_samples < 4:
+        raise ValueError(f"n_samples must be >= 4, got {n_samples}")
     rng = np.random.default_rng(seed)
     bits = rng.integers(0, 2, size=(n_samples, n_bits))
     y = (np.sum(bits, axis=1) % 2).astype(np.int64)
@@ -118,6 +128,12 @@ def make_symbolic_sequence_dataset(
     seed: int = 42,
 ) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
     """Generate a structured order-sensitive sequence classification task for Transformer ablations."""
+    if n_samples < 4:
+        raise ValueError(f"n_samples must be >= 4, got {n_samples}")
+    if seq_len < 2:
+        raise ValueError(f"seq_len must be >= 2, got {seq_len}")
+    if vocab_size < 2:
+        raise ValueError(f"vocab_size must be >= 2, got {vocab_size}")
     rng = np.random.default_rng(seed)
     X = rng.integers(0, vocab_size, size=(n_samples, seq_len), dtype=np.int64)
     half = seq_len // 2
@@ -145,6 +161,12 @@ def make_long_context_recall_dataset(
     Any model whose receptive field covers only the last window W < seq_len - signal_tokens
     gets ~50% random chance; a model with working long-term memory recovers the signal cleanly.
     """
+    if n_samples < 4:
+        raise ValueError(f"n_samples must be >= 4, got {n_samples}")
+    if vocab_size < 3:
+        raise ValueError(f"vocab_size must be >= 3 (2 cue symbols + query marker), got {vocab_size}")
+    if signal_tokens < 1:
+        raise ValueError(f"signal_tokens must be >= 1, got {signal_tokens}")
     if seq_len <= signal_tokens + 1:
         raise ValueError(f"seq_len ({seq_len}) must exceed signal_tokens + 1 ({signal_tokens + 1})")
     rng = np.random.default_rng(seed)
@@ -170,6 +192,8 @@ def to_dataloader(
     seed: int = 42,
 ) -> DataLoader:
     """Wrap numpy/tensor `(X, y)` pairs into a deterministically shuffled PyTorch DataLoader."""
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
     if isinstance(data, DataLoader):
         return data
     X, y = data

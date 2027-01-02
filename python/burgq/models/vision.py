@@ -43,6 +43,8 @@ class VisionQuantumHybrid(nn.Module):
             self.patch_embed: nn.Module | None = None
             self.encoder: nn.Module | None = None
         else:
+            if patch_size < 1 or image_size < patch_size:
+                raise ValueError(f"Invalid patch_size ({patch_size}) for image_size ({image_size})")
             self.backbone = nn.Identity()
             self.patch_embed = nn.Conv2d(in_channels, d_model, kernel_size=patch_size, stride=patch_size)
             n_patches = (image_size // patch_size) ** 2
@@ -68,6 +70,10 @@ class VisionQuantumHybrid(nn.Module):
     def forward(self, images: torch.Tensor) -> torch.Tensor:
         if self.patch_embed is not None and self.encoder is not None:
             x = self.patch_embed(images).flatten(2).transpose(1, 2)
+            if x.shape[1] > self.pos_embed.shape[1]:
+                raise ValueError(
+                    f"Input image yields {x.shape[1]} patches, exceeding configured pos_embed capacity ({self.pos_embed.shape[1]})"
+                )
             x = x + self.pos_embed[:, : x.shape[1], :]
             feat = self.encoder(x).mean(dim=1)
         else:

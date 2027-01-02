@@ -39,17 +39,19 @@ class QuantumLoRALayer(nn.Module):
         for p in self.base_linear.parameters():
             p.requires_grad_(False)
 
+        dev = base_linear.weight.device
         in_f = base_linear.in_features
         out_f = base_linear.out_features
         self.qubits = int(qubits)
         self.alpha = float(alpha)
         self.scaling = self.alpha / max(1, self.qubits)
+        self.adapter_enabled = True
 
         gen = torch.Generator().manual_seed(seed)
-        self.lora_a = nn.Linear(in_f, self.qubits, bias=False)
+        self.lora_a = nn.Linear(in_f, self.qubits, bias=False).to(device=dev)
         with torch.no_grad():
             self.lora_a.weight.copy_(
-                torch.randn(self.qubits, in_f, generator=gen) * (1.0 / math.sqrt(in_f))
+                (torch.randn(self.qubits, in_f, generator=gen) * (1.0 / math.sqrt(in_f))).to(device=dev)
             )
 
         self.quantum = QuantumLayer(
@@ -64,18 +66,20 @@ class QuantumLoRALayer(nn.Module):
             init_strategy="identity_block",
             trainable_scaling=True,
             seed=seed,
-        )
-        self.lora_b = nn.Linear(self.quantum.out_features, out_f, bias=False)
+        ).to(device=dev)
+        self.lora_b = nn.Linear(self.quantum.out_features, out_f, bias=False).to(device=dev)
         with torch.no_grad():
             if zero_init_head:
                 self.lora_b.weight.zero_()
             else:
                 self.lora_b.weight.copy_(
-                    torch.randn(out_f, self.quantum.out_features, generator=gen) * 0.02
+                    (torch.randn(out_f, self.quantum.out_features, generator=gen) * 0.02).to(device=dev)
                 )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         base_out = self.base_linear(x)
+        if not self.adapter_enabled:
+            return base_out
         angles = torch.tanh(self.lora_a(x)) * math.pi
         q_out = self.quantum(angles)
         return base_out + self.scaling * self.lora_b(q_out)

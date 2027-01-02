@@ -28,6 +28,8 @@ def sample_syndromes(
     seed: int = 42,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Sample detector events `(shots, num_detectors)` and logical flips `(shots, num_logicals)` in Rust."""
+    if int(shots) < 1:
+        raise ValueError(f"shots must be >= 1, got {shots}")
     det_b, log_b, n_det, n_log = _burgq_core.py_sample_qec_syndromes(
         code_kind,
         int(size_param),
@@ -91,6 +93,8 @@ def train_qec_decoder(
     """Sample syndromes in Rust and train a `NeuralSyndromeDecoder` end-to-end."""
     from burgq.backends.torch_backend import resolve_torch_device
 
+    if int(train_shots) < 1 or int(val_shots) < 1 or int(batch_size) < 1:
+        raise ValueError("train_shots, val_shots, and batch_size must all be >= 1.")
     dev = resolve_torch_device(device)
     torch.manual_seed(seed)
     tr_d, tr_l = sample_syndromes(code_kind, size_param, rounds=rounds, phys_error_rate=phys_error_rate, shots=train_shots, seed=seed)

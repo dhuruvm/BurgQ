@@ -61,8 +61,8 @@ pub fn emit_mlir(module: &BhirModule) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "// BURG Q Hybrid IR (BHIR v{}) -> MLIR dialect textual form", module.version);
     let _ = writeln!(out, "builtin.module @{} attributes {{", sanitize_ident(&module.name));
-    let _ = writeln!(out, "  burgq.gradient = \"{}\",", module.gradient_method);
-    let _ = writeln!(out, "  burgq.backend = \"{}\"", module.target_backend);
+    let _ = writeln!(out, "  burgq.gradient = \"{}\",", escape_mlir_string(&module.gradient_method));
+    let _ = writeln!(out, "  burgq.backend = \"{}\"", escape_mlir_string(&module.target_backend));
     let _ = writeln!(out, "}} {{");
 
     for (ci, circuit) in module.circuits.iter().enumerate() {
@@ -100,7 +100,11 @@ pub fn emit_mlir(module: &BhirModule) -> String {
                 circuit.num_qubits
             );
         }
-        let obs_labels: Vec<String> = circuit.observables.iter().map(|o| format!("\"{}\"", o.name)).collect();
+        let obs_labels: Vec<String> = circuit
+            .observables
+            .iter()
+            .map(|o| format!("\"{}\"", escape_mlir_string(&o.name)))
+            .collect();
         let _ = writeln!(
             out,
             "    %z = \"burgq.measure_expval\"(%q) {{observables = [{}]}} : (!burgq.qreg<{}>) -> tensor<{}xf64>",
@@ -125,7 +129,30 @@ pub fn emit_mlir(module: &BhirModule) -> String {
 }
 
 fn sanitize_ident(s: &str) -> String {
-    s.chars()
+    let cleaned: String = s
+        .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
-        .collect()
+        .collect();
+    if cleaned.is_empty() {
+        "burgq_module".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn escape_mlir_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\00"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }

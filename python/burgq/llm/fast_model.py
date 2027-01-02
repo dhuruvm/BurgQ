@@ -124,6 +124,14 @@ class _GQAAttention(nn.Module):
             k_att = k_att.to(dtype=target_dt)
         if attn_mask is not None:
             out = F.scaled_dot_product_attention(q, k_att, v_att, attn_mask=attn_mask, is_causal=False)
+        elif kv_cache is not None and seq_len > 1:
+            # Explicit offset causal mask for multi-token chunked prefill with existing KV cache
+            total_k = int(k_att.shape[2])
+            past_len = total_k - seq_len
+            q_idx = torch.arange(past_len, total_k, device=x.device).unsqueeze(1)
+            k_idx = torch.arange(total_k, device=x.device).unsqueeze(0)
+            causal_mask = (q_idx >= k_idx).unsqueeze(0).unsqueeze(0)  # (1, 1, seq_len, total_k)
+            out = F.scaled_dot_product_attention(q, k_att, v_att, attn_mask=causal_mask, is_causal=False)
         else:
             is_causal = kv_cache is None and seq_len > 1
             out = F.scaled_dot_product_attention(q, k_att, v_att, is_causal=is_causal)
@@ -154,10 +162,11 @@ class _DecoderBlock(nn.Module):
         sin: torch.Tensor,
         kv_cache: Any = None,
         attn_mask: torch.Tensor | None = None,
+        doc_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, Any]:
         normed = self.input_layernorm(x)
         if self.is_gdn2:
-            h, new_state = self.gdn2(normed, state_cache=kv_cache)
+            h, new_state = self.gdn2(normed, state_cache=kv_cache, doc_ids=doc_ids)
         else:
             h, new_state = self.self_attn(normed, cos, sin, kv_cache=kv_cache, attn_mask=attn_mask)
         x = x + h
@@ -251,13 +260,16 @@ class BurgQCausalLM(nn.Module):
                     s: torch.Tensor,
                     _blk: _DecoderBlock = blk,
                     _am: torch.Tensor | None = attn_mask,
+                    _di: torch.Tensor | None = doc_ids,
                 ) -> torch.Tensor:
-                    return _blk(h, c, s, kv_cache=None, attn_mask=_am)[0]
+                    return _blk(h, c, s, kv_cache=None, attn_mask=_am, doc_ids=_di)[0]
 
                 x = torch_checkpoint(_run_blk, x, cos, sin, use_reentrant=False)
                 continue
             kv_i = past_key_values[i] if past_key_values is not None else None
-            x, nkv = blk(x, cos, sin, kv_cache=kv_i, attn_mask=attn_mask)
+            x, nkv = blk(
+                x, cos, sin, kv_cache=kv_i, attn_mask=attn_mask, doc_ids=(doc_ids if past_key_values is None else None)
+            )
             if new_kvs is not None:
                 new_kvs.append(nkv)
         return self.norm(x), new_kvs
@@ -280,20 +292,32 @@ class BurgQCausalLM(nn.Module):
             use_cache=use_cache,
         )
         if labels is not None and self.config.use_chunked_ce and not use_cache:
-            shift_h = hidden[:, :-1, :].contiguous()
-            shift_y = labels[:, 1:].contiguous()
-            loss = chunked_cross_entropy(
-                shift_h, self.lm_head.weight, shift_y, chunk_size=self.config.ce_chunk_size
-            )
+            if hidden.shape[1] < 2:
+                loss = hidden.sum() * 0.0
+            else:
+                shift_h = hidden[:, :-1, :].contiguous()
+                shift_y = labels[:, 1:].contiguous()
+                if int((shift_y != -100).sum().item()) == 0:
+                    loss = shift_h.sum() * 0.0
+                else:
+                    loss = chunked_cross_entropy(
+                        shift_h, self.lm_head.weight, shift_y, chunk_size=self.config.ce_chunk_size
+                    )
             return {"loss": loss, "hidden_states": hidden}
         w_head = self.lm_head.weight
         h_in = hidden if hidden.dtype == w_head.dtype else hidden.to(dtype=w_head.dtype)
         logits = F.linear(h_in, w_head)
         out: dict[str, Any] = {"logits": logits}
         if labels is not None:
-            shift_logits = logits[:, :-1, :].reshape(-1, logits.shape[-1]).float()
-            shift_labels = labels[:, 1:].reshape(-1)
-            out["loss"] = F.cross_entropy(shift_logits, shift_labels, ignore_index=-100)
+            if logits.shape[1] < 2:
+                out["loss"] = logits.sum() * 0.0
+            else:
+                shift_logits = logits[:, :-1, :].reshape(-1, logits.shape[-1]).float()
+                shift_labels = labels[:, 1:].reshape(-1)
+                if int((shift_labels != -100).sum().item()) == 0:
+                    out["loss"] = shift_logits.sum() * 0.0
+                else:
+                    out["loss"] = F.cross_entropy(shift_logits, shift_labels, ignore_index=-100)
         if use_cache:
             out["past_key_values"] = new_kvs
         return out
@@ -313,57 +337,75 @@ class BurgQCausalLM(nn.Module):
         streamer: Any | None = None,
     ) -> torch.Tensor:
         """Fast autoregressive decoding supporting mixed KV + GDN-2 recurrent state caches."""
+        if not math.isfinite(temperature) or temperature < 0.0:
+            raise ValueError(f"temperature must be finite and >= 0.0, got {temperature}")
+        if not math.isfinite(repetition_penalty) or repetition_penalty <= 0.0:
+            raise ValueError(f"repetition_penalty must be finite and > 0.0, got {repetition_penalty}")
+        was_training = self.training
         self.eval()
-        ids = input_ids.clone()
-        stop_set: set[int] = set(int(t) for t in stop_token_ids) if stop_token_ids else set()
-        if eos_token_id is not None:
-            stop_set.add(int(eos_token_id))
-        out = self.forward(ids, use_cache=True)
-        past = out["past_key_values"]
-        next_logits = out["logits"][:, -1, :]
-        for _ in range(max_new_tokens):
-            logits = next_logits.float().clone()
-            if repetition_penalty != 1.0:
-                for b in range(logits.shape[0]):
-                    seen = torch.unique(ids[b])
-                    vals = logits[b, seen]
-                    logits[b, seen] = torch.where(
-                        vals > 0.0, vals / repetition_penalty, vals * repetition_penalty
-                    )
-            if temperature <= 0.0:
-                next_tok = logits.argmax(dim=-1, keepdim=True)
-            else:
-                logits = logits / temperature
-                if top_k > 0 and top_k < logits.shape[-1]:
-                    kth = torch.topk(logits, top_k, dim=-1).values[:, -1:]
-                    logits = logits.masked_fill(logits < kth, float("-inf"))
-                if 0.0 < top_p < 1.0:
-                    sorted_logits, sorted_indices = torch.sort(logits, descending=True, dim=-1)
-                    cumulative_probs = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
-                    sorted_indices_to_remove = cumulative_probs > top_p
-                    sorted_indices_to_remove[:, 1:] = sorted_indices_to_remove[:, :-1].clone()
-                    sorted_indices_to_remove[:, 0] = False
-                    remove_mask = sorted_indices_to_remove.scatter(1, sorted_indices, sorted_indices_to_remove)
-                    logits = logits.masked_fill(remove_mask, float("-inf"))
-                probs = torch.softmax(logits, dim=-1)
-                next_tok = torch.multinomial(probs, num_samples=1)
-            ids = torch.cat([ids, next_tok], dim=1)
-            if streamer is not None:
-                streamer(int(next_tok[0, 0].item()))
-            if stop_set and ids.shape[0] == 1 and int(next_tok[0, 0].item()) in stop_set:
-                break
-            if eos_token_id is not None and bool((next_tok == eos_token_id).all().item()):
-                break
-            out = self.forward(next_tok, past_key_values=past, use_cache=True)
+        try:
+            ids = input_ids.clone()
+            n_steps = max(0, int(max_new_tokens))
+            if n_steps == 0:
+                return ids
+            stop_set: set[int] = set(int(t) for t in stop_token_ids) if stop_token_ids else set()
+            if eos_token_id is not None:
+                stop_set.add(int(eos_token_id))
+            out = self.forward(ids, use_cache=True)
             past = out["past_key_values"]
             next_logits = out["logits"][:, -1, :]
-        return ids
+            for step_idx in range(n_steps):
+                logits = next_logits.float().clone()
+                if repetition_penalty != 1.0:
+                    for b in range(logits.shape[0]):
+                        seen = torch.unique(ids[b])
+                        vals = logits[b, seen]
+                        logits[b, seen] = torch.where(
+                            vals > 0.0, vals / repetition_penalty, vals * repetition_penalty
+                        )
+                if temperature <= 0.0:
+                    next_tok = logits.argmax(dim=-1, keepdim=True)
+                else:
+                    logits = logits / temperature
+                    if top_k > 0 and top_k < logits.shape[-1]:
+                        kth = torch.topk(logits, top_k, dim=-1).values[:, -1:]
+                        logits = logits.masked_fill(logits < kth, float("-inf"))
+                    if 0.0 < top_p < 1.0:
+                        sorted_logits, sorted_indices = torch.sort(logits, descending=True, dim=-1)
+                        cumulative_probs = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
+                        sorted_indices_to_remove = cumulative_probs > top_p
+                        sorted_indices_to_remove[:, 1:] = sorted_indices_to_remove[:, :-1].clone()
+                        sorted_indices_to_remove[:, 0] = False
+                        remove_mask = sorted_indices_to_remove.scatter(1, sorted_indices, sorted_indices_to_remove)
+                        logits = logits.masked_fill(remove_mask, float("-inf"))
+                    probs = torch.softmax(logits, dim=-1)
+                    next_tok = torch.multinomial(probs, num_samples=1)
+                ids = torch.cat([ids, next_tok], dim=1)
+                if streamer is not None:
+                    streamer(int(next_tok[0, 0].item()))
+                if stop_set and ids.shape[0] == 1 and int(next_tok[0, 0].item()) in stop_set:
+                    break
+                if eos_token_id is not None and bool((next_tok == eos_token_id).all().item()):
+                    break
+                if step_idx + 1 < n_steps:
+                    out = self.forward(next_tok, past_key_values=past, use_cache=True)
+                    past = out["past_key_values"]
+                    next_logits = out["logits"][:, -1, :]
+            return ids
+        finally:
+            self.train(was_training)
 
     def save_pretrained_safetensors(self, output_dir: str | Path) -> Path:
+        import burgq as _bq
+
         out_dir = Path(output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "config.json").write_text(json.dumps(self.config.to_dict(), indent=2), encoding="utf-8")
-        save_safetensors(out_dir / "model.safetensors", self.state_dict(), metadata={"architecture": "burgq_lm", "burgq_version": "3.0.0"})
+        save_safetensors(
+            out_dir / "model.safetensors",
+            self.state_dict(),
+            metadata={"architecture": "burgq_lm", "burgq_version": str(_bq.__version__)},
+        )
         return out_dir
 
 

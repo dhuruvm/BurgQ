@@ -27,28 +27,41 @@ def build_jax_quantum_fn(circuit: _burgq_core.CircuitSpec, *, method: str = "adj
     n_obs = circuit.num_observables
 
     def _fwd_call(x_np: np.ndarray, w_np: np.ndarray) -> np.ndarray:
+        out_dtype = x_np.dtype
+        bsz = int(x_np.shape[0])
+        if bsz == 0:
+            return np.empty((0, n_obs), dtype=out_dtype)
         x64 = np.ascontiguousarray(x_np, dtype=np.float64)
         w64 = np.ascontiguousarray(w_np, dtype=np.float64)
         raw, _ = _burgq_core.run_batch_forward_bytes(
-            circuit, x64.tobytes(), int(x64.shape[0]), w64.tobytes(), shots=None, noise=None, seed=seed
+            circuit, x64.tobytes(), bsz, w64.tobytes(), shots=None, noise=None, seed=seed
         )
-        return np.frombuffer(raw, dtype=np.float64).reshape(x64.shape[0], n_obs).copy()
+        return np.frombuffer(raw, dtype=np.float64).reshape(bsz, n_obs).astype(out_dtype, copy=True)
 
     def _vjp_call(x_np: np.ndarray, w_np: np.ndarray, go_np: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        x_dtype = x_np.dtype
+        w_dtype = w_np.dtype
+        bsz = int(x_np.shape[0])
+        if bsz == 0:
+            return np.empty(x_np.shape, dtype=x_dtype), np.zeros(w_np.shape, dtype=w_dtype)
         x64 = np.ascontiguousarray(x_np, dtype=np.float64)
         w64 = np.ascontiguousarray(w_np, dtype=np.float64)
         go64 = np.ascontiguousarray(go_np, dtype=np.float64)
         gw_b, gx_b, _ = _burgq_core.run_batch_vjp_bytes(
-            circuit, x64.tobytes(), int(x64.shape[0]), w64.tobytes(), go64.tobytes(),
+            circuit, x64.tobytes(), bsz, w64.tobytes(), go64.tobytes(),
             method=method, compute_input_grad=True, shots=None, noise=None, seed=seed,
         )
-        gw = np.frombuffer(gw_b, dtype=np.float64).copy()
-        gx = np.frombuffer(gx_b, dtype=np.float64).reshape(x64.shape).copy() if gx_b is not None else np.zeros_like(x64)
+        gw = np.frombuffer(gw_b, dtype=np.float64).astype(w_dtype, copy=True)
+        gx = (
+            np.frombuffer(gx_b, dtype=np.float64).reshape(x64.shape).astype(x_dtype, copy=True)
+            if gx_b is not None
+            else np.zeros(x64.shape, dtype=x_dtype)
+        )
         return gx, gw
 
     @jax.custom_vjp
     def _quantum_fn(x_2d: Any, weights: Any) -> Any:
-        out_spec = jax.ShapeDtypeStruct((x_2d.shape[0], n_obs), jnp.float64)
+        out_spec = jax.ShapeDtypeStruct((x_2d.shape[0], n_obs), x_2d.dtype)
         return jax.pure_callback(_fwd_call, out_spec, x_2d, weights)
 
     def _f_fwd(x_2d: Any, weights: Any) -> tuple[Any, tuple[Any, Any]]:
@@ -57,8 +70,8 @@ def build_jax_quantum_fn(circuit: _burgq_core.CircuitSpec, *, method: str = "adj
     def _f_bwd(res: tuple[Any, Any], g_out: Any) -> tuple[Any, Any]:
         x_2d, weights = res
         spec = (
-            jax.ShapeDtypeStruct(x_2d.shape, jnp.float64),
-            jax.ShapeDtypeStruct(weights.shape, jnp.float64),
+            jax.ShapeDtypeStruct(x_2d.shape, x_2d.dtype),
+            jax.ShapeDtypeStruct(weights.shape, weights.dtype),
         )
         return jax.pure_callback(_vjp_call, spec, x_2d, weights, g_out)
 

@@ -246,6 +246,7 @@ pub fn parse_observable(spec: &str) -> Result<Observable, BurgQCoreError> {
     let chars: Vec<char> = trimmed.chars().collect();
     let mut chunks: Vec<(f64, String)> = Vec::new();
     let mut cur_sign = 1.0f64;
+    let mut pending_sign = false;
     let mut buf = String::new();
     for (i, &ch) in chars.iter().enumerate() {
         let is_exp_sign = i > 0
@@ -256,11 +257,26 @@ pub fn parse_observable(spec: &str) -> Result<Observable, BurgQCoreError> {
             if !s.is_empty() {
                 chunks.push((cur_sign, s.to_string()));
                 buf.clear();
+                pending_sign = true;
+            } else if pending_sign {
+                return Err(BurgQCoreError::IncompatibleConfiguration(format!(
+                    "Consecutive sign operators in observable '{spec}'"
+                )));
+            } else {
+                pending_sign = true;
             }
             cur_sign = if ch == '-' { -1.0 } else { 1.0 };
         } else {
+            if !ch.is_whitespace() {
+                pending_sign = false;
+            }
             buf.push(ch);
         }
+    }
+    if pending_sign && buf.trim().is_empty() {
+        return Err(BurgQCoreError::IncompatibleConfiguration(format!(
+            "Trailing sign operator in observable '{spec}'"
+        )));
     }
     if !buf.trim().is_empty() {
         chunks.push((cur_sign, buf.trim().to_string()));
@@ -285,7 +301,12 @@ pub fn parse_observable(spec: &str) -> Result<Observable, BurgQCoreError> {
         } else {
             (sign, rt.as_str())
         };
-        let mut ops = Vec::new();
+        if !coeff.is_finite() {
+            return Err(BurgQCoreError::NonFiniteValue {
+                context: format!("observable '{spec}' coefficient"),
+            });
+        }
+        let mut ops: Vec<(usize, Pauli)> = Vec::new();
         for tok in body.split_whitespace() {
             if tok.eq_ignore_ascii_case("I") {
                 continue;
@@ -301,6 +322,11 @@ pub fn parse_observable(spec: &str) -> Result<Observable, BurgQCoreError> {
                     "Invalid qubit index in Pauli token '{tok}' (expected e.g. Z0)"
                 ))
             })?;
+            if ops.iter().any(|&(existing_q, _)| existing_q == q) {
+                return Err(BurgQCoreError::IncompatibleConfiguration(format!(
+                    "Duplicate Pauli operator on qubit {q} in observable term '{rt}'"
+                )));
+            }
             ops.push((q, p));
         }
         terms.push(PauliTerm::new(coeff, ops));
@@ -322,111 +348,178 @@ pub fn parse_openqasm3(source: &str) -> Result<CircuitSpec, BurgQCoreError> {
     let mut has_weights = false;
     let mut gates: Vec<GateOp> = Vec::new();
 
+    const MAX_QASM_PARAMS: usize = 1_000_000;
     for raw_line in source.lines() {
         let line = raw_line.split("//").next().unwrap_or("").trim();
-        if line.is_empty()
-            || line.starts_with("OPENQASM")
-            || line.starts_with("include")
-            || line.starts_with("bit[")
-            || line.starts_with("creg ")
-            || line.starts_with("measure ")
-            || line.starts_with("reset ")
-            || line.starts_with("barrier")
-            || line.contains("= measure ")
-        {
+        if line.is_empty() {
             continue;
         }
-        let stmt = line.trim_end_matches(';').trim();
-        if stmt.starts_with("qubit[") {
-            if let Some(end) = stmt.find(']') {
+        for raw_stmt in line.split(';') {
+            let stmt = raw_stmt.trim();
+            if stmt.is_empty()
+                || stmt.starts_with("OPENQASM")
+                || stmt.starts_with("include")
+                || stmt.starts_with("bit[")
+                || stmt.starts_with("creg ")
+                || stmt.starts_with("measure ")
+                || stmt.starts_with("reset ")
+                || stmt.starts_with("barrier")
+                || stmt.contains("= measure ")
+            {
+                continue;
+            }
+            if stmt.starts_with("qubit[") {
+                let end = stmt.find(']').filter(|&e| e > 6).ok_or_else(|| {
+                    BurgQCoreError::IncompatibleConfiguration(format!("Invalid qubit declaration: {stmt}"))
+                })?;
                 let n: usize = stmt[6..end].trim().parse().map_err(|_| {
-                    BurgQCoreError::IncompatibleConfiguration(format!("Invalid qubit declaration: {line}"))
+                    BurgQCoreError::IncompatibleConfiguration(format!("Invalid qubit declaration: {stmt}"))
                 })?;
+                if n > burgq_core::MAX_CLIFFORD_QUBITS {
+                    return Err(BurgQCoreError::InvalidQubitCount(n));
+                }
                 num_qubits = num_qubits.max(n);
+                continue;
             }
-            continue;
-        }
-        if stmt.starts_with("qreg ") {
-            if let (Some(lb), Some(rb)) = (stmt.find('['), stmt.find(']')) {
-                let n: usize = stmt[lb + 1..rb].trim().parse().map_err(|_| {
-                    BurgQCoreError::IncompatibleConfiguration(format!("Invalid qreg declaration: {line}"))
-                })?;
-                num_qubits = num_qubits.max(n);
-            }
-            continue;
-        }
-        if stmt.starts_with("input ") {
-            if let Some(name) = stmt.split_whitespace().last() {
-                if let Some(rest) = name.strip_prefix("x_") {
-                    if let Ok(idx) = rest.parse::<usize>() {
-                        has_inputs = true;
-                        max_input = max_input.max(idx + 1);
+            if stmt.starts_with("qreg ") {
+                let (lb, rb) = match (stmt.find('['), stmt.find(']')) {
+                    (Some(lb), Some(rb)) if lb + 1 < rb => (lb, rb),
+                    _ => {
+                        return Err(BurgQCoreError::IncompatibleConfiguration(format!(
+                            "Invalid qreg declaration: {stmt}"
+                        )));
                     }
-                } else if let Some(rest) = name.strip_prefix("w_") {
-                    if let Ok(idx) = rest.parse::<usize>() {
-                        has_weights = true;
-                        max_weight = max_weight.max(idx + 1);
+                };
+                let n: usize = stmt[lb + 1..rb].trim().parse().map_err(|_| {
+                    BurgQCoreError::IncompatibleConfiguration(format!("Invalid qreg declaration: {stmt}"))
+                })?;
+                if n > burgq_core::MAX_CLIFFORD_QUBITS {
+                    return Err(BurgQCoreError::InvalidQubitCount(n));
+                }
+                num_qubits = num_qubits.max(n);
+                continue;
+            }
+            if stmt.starts_with("input ") {
+                if let Some(name) = stmt.split_whitespace().last() {
+                    if let Some(rest) = name.strip_prefix("x_") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            let next = idx.checked_add(1).filter(|&v| v <= MAX_QASM_PARAMS).ok_or_else(|| {
+                                BurgQCoreError::IncompatibleConfiguration(format!("Input index overflow in '{stmt}'"))
+                            })?;
+                            has_inputs = true;
+                            max_input = max_input.max(next);
+                        }
+                    } else if let Some(rest) = name.strip_prefix("w_") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            let next = idx.checked_add(1).filter(|&v| v <= MAX_QASM_PARAMS).ok_or_else(|| {
+                                BurgQCoreError::IncompatibleConfiguration(format!("Weight index overflow in '{stmt}'"))
+                            })?;
+                            has_weights = true;
+                            max_weight = max_weight.max(next);
+                        }
+                    } else if (name == "x" || name == "w") && stmt.contains("array[") {
+                        if let (Some(comma), Some(rb)) = (stmt.rfind(','), stmt.rfind(']')) {
+                            if comma + 1 < rb {
+                                if let Ok(len) = stmt[comma + 1..rb].trim().parse::<usize>() {
+                                    if len > MAX_QASM_PARAMS {
+                                        return Err(BurgQCoreError::IncompatibleConfiguration(format!(
+                                            "Parameter array length overflow in '{stmt}'"
+                                        )));
+                                    }
+                                    if name == "x" {
+                                        has_inputs = true;
+                                        max_input = max_input.max(len);
+                                    } else {
+                                        has_weights = true;
+                                        max_weight = max_weight.max(len);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
+                continue;
             }
-            continue;
-        }
-        // Parse gate call: `op[(angle)] q[a][, q[b]]`
-        let (head, arg_str, rest) = if let Some(lp) = stmt.find('(') {
-            let rp = stmt.find(')').ok_or_else(|| {
-                BurgQCoreError::IncompatibleConfiguration(format!("Unclosed '(' in QASM3: {line}"))
-            })?;
-            (stmt[..lp].trim(), Some(stmt[lp + 1..rp].trim()), stmt[rp + 1..].trim())
-        } else {
-            let mut sp = stmt.splitn(2, char::is_whitespace);
-            (sp.next().unwrap_or("").trim(), None, sp.next().unwrap_or("").trim())
-        };
-        if head.is_empty() || rest.is_empty() {
-            continue;
-        }
-        let kind = match head.to_ascii_lowercase().as_str() {
-            "h" => GateKind::H,
-            "x" => GateKind::X,
-            "y" => GateKind::Y,
-            "z" => GateKind::Z,
-            "s" => GateKind::S,
-            "sdg" => GateKind::Sdg,
-            "t" => GateKind::T,
-            "tdg" => GateKind::Tdg,
-            "rx" => GateKind::Rx,
-            "ry" => GateKind::Ry,
-            "rz" => GateKind::Rz,
-            "cx" | "cnot" => GateKind::CNOT,
-            "cz" => GateKind::CZ,
-            "swap" => GateKind::SWAP,
-            "rxx" => GateKind::Rxx,
-            "ryy" => GateKind::Ryy,
-            "rzz" => GateKind::Rzz,
-            "crx" => GateKind::CRx,
-            "cry" => GateKind::CRy,
-            "crz" => GateKind::CRz,
-            other => {
+            // Parse gate call: `op[(angle)] q[a][, q[b]]`
+            let (head, arg_str, rest) = if let Some(lp) = stmt.find('(') {
+                let rp = stmt.rfind(')').filter(|&r| r > lp).ok_or_else(|| {
+                    BurgQCoreError::IncompatibleConfiguration(format!("Malformed parentheses in QASM3: {stmt}"))
+                })?;
+                (stmt[..lp].trim(), Some(stmt[lp + 1..rp].trim()), stmt[rp + 1..].trim())
+            } else {
+                if stmt.contains(')') {
+                    return Err(BurgQCoreError::IncompatibleConfiguration(format!(
+                        "Unexpected ')' in QASM3: {stmt}"
+                    )));
+                }
+                let mut sp = stmt.splitn(2, char::is_whitespace);
+                (sp.next().unwrap_or("").trim(), None, sp.next().unwrap_or("").trim())
+            };
+            if head.is_empty() || rest.is_empty() {
                 return Err(BurgQCoreError::IncompatibleConfiguration(format!(
-                    "Unsupported OpenQASM 3 gate '{other}'"
+                    "Malformed OpenQASM 3 statement: {stmt}"
                 )));
             }
-        };
-        let mut qubits = Vec::new();
-        for qt in rest.split(',') {
-            let q_tok = qt.trim();
-            if let (Some(lb), Some(rb)) = (q_tok.find('['), q_tok.find(']')) {
+            let kind = match head.to_ascii_lowercase().as_str() {
+                "h" => GateKind::H,
+                "x" => GateKind::X,
+                "y" => GateKind::Y,
+                "z" => GateKind::Z,
+                "s" => GateKind::S,
+                "sdg" => GateKind::Sdg,
+                "t" => GateKind::T,
+                "tdg" => GateKind::Tdg,
+                "rx" => GateKind::Rx,
+                "ry" => GateKind::Ry,
+                "rz" => GateKind::Rz,
+                "cx" | "cnot" => GateKind::CNOT,
+                "cz" => GateKind::CZ,
+                "swap" => GateKind::SWAP,
+                "rxx" => GateKind::Rxx,
+                "ryy" => GateKind::Ryy,
+                "rzz" => GateKind::Rzz,
+                "crx" => GateKind::CRx,
+                "cry" => GateKind::CRy,
+                "crz" => GateKind::CRz,
+                other => {
+                    return Err(BurgQCoreError::IncompatibleConfiguration(format!(
+                        "Unsupported OpenQASM 3 gate '{other}'"
+                    )));
+                }
+            };
+            let mut qubits = Vec::new();
+            for qt in rest.split(',') {
+                let q_tok = qt.trim();
+                let (lb, rb) = match (q_tok.find('['), q_tok.find(']')) {
+                    (Some(lb), Some(rb)) if lb + 1 < rb => (lb, rb),
+                    _ => {
+                        return Err(BurgQCoreError::IncompatibleConfiguration(format!(
+                            "Invalid qubit operand '{q_tok}'"
+                        )));
+                    }
+                };
                 let qi: usize = q_tok[lb + 1..rb].trim().parse().map_err(|_| {
                     BurgQCoreError::IncompatibleConfiguration(format!("Invalid qubit index in '{q_tok}'"))
                 })?;
+                let needed = qi.checked_add(1).ok_or(BurgQCoreError::InvalidQubitCount(usize::MAX))?;
+                if needed > burgq_core::MAX_CLIFFORD_QUBITS {
+                    return Err(BurgQCoreError::InvalidQubitCount(needed));
+                }
                 qubits.push(qi);
-                num_qubits = num_qubits.max(qi + 1);
+                num_qubits = num_qubits.max(needed);
             }
+            let param = match arg_str {
+                None => None,
+                Some(a) => Some(parse_qasm_param(
+                    a,
+                    &mut has_inputs,
+                    &mut max_input,
+                    &mut has_weights,
+                    &mut max_weight,
+                )?),
+            };
+            gates.push(GateOp { kind, qubits, param });
         }
-        let param = match arg_str {
-            None => None,
-            Some(a) => Some(parse_qasm_param(a, &mut has_inputs, &mut max_input, &mut has_weights, &mut max_weight)?),
-        };
-        gates.push(GateOp { kind, qubits, param });
     }
 
     if num_qubits == 0 {
@@ -447,22 +540,238 @@ pub fn parse_openqasm3(source: &str) -> Result<CircuitSpec, BurgQCoreError> {
     Ok(spec)
 }
 
+struct AngleParser<'a> {
+    src: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> AngleParser<'a> {
+    fn new(s: &'a str) -> Self {
+        Self { src: s.as_bytes(), pos: 0 }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.src.len() && self.src[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_expr(&mut self) -> Result<f64, BurgQCoreError> {
+        let mut lhs = self.parse_term()?;
+        loop {
+            self.skip_ws();
+            if self.pos >= self.src.len() {
+                break;
+            }
+            match self.src[self.pos] {
+                b'+' => {
+                    self.pos += 1;
+                    lhs += self.parse_term()?;
+                }
+                b'-' => {
+                    self.pos += 1;
+                    lhs -= self.parse_term()?;
+                }
+                _ => break,
+            }
+        }
+        if !lhs.is_finite() {
+            return Err(BurgQCoreError::NonFiniteValue {
+                context: "OpenQASM 3 angle expression".into(),
+            });
+        }
+        Ok(lhs)
+    }
+
+    fn parse_term(&mut self) -> Result<f64, BurgQCoreError> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            self.skip_ws();
+            if self.pos >= self.src.len() {
+                break;
+            }
+            match self.src[self.pos] {
+                b'*' => {
+                    self.pos += 1;
+                    lhs *= self.parse_unary()?;
+                }
+                b'/' => {
+                    self.pos += 1;
+                    let rhs = self.parse_unary()?;
+                    if rhs == 0.0 {
+                        return Err(BurgQCoreError::IncompatibleConfiguration(
+                            "Division by zero in OpenQASM 3 angle expression".into(),
+                        ));
+                    }
+                    lhs /= rhs;
+                }
+                _ => break,
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Result<f64, BurgQCoreError> {
+        self.skip_ws();
+        if self.pos < self.src.len() {
+            if self.src[self.pos] == b'+' {
+                self.pos += 1;
+                return self.parse_unary();
+            }
+            if self.src[self.pos] == b'-' {
+                self.pos += 1;
+                return Ok(-self.parse_unary()?);
+            }
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Result<f64, BurgQCoreError> {
+        self.skip_ws();
+        if self.pos >= self.src.len() {
+            return Err(BurgQCoreError::IncompatibleConfiguration(
+                "Unexpected end of OpenQASM 3 angle literal".into(),
+            ));
+        }
+        if self.src[self.pos] == b'(' {
+            self.pos += 1;
+            let v = self.parse_expr()?;
+            self.skip_ws();
+            if self.pos >= self.src.len() || self.src[self.pos] != b')' {
+                return Err(BurgQCoreError::IncompatibleConfiguration(
+                    "Unclosed '(' in OpenQASM 3 angle literal".into(),
+                ));
+            }
+            self.pos += 1;
+            return Ok(v);
+        }
+        let rest = &self.src[self.pos..];
+        if rest.len() >= 2
+            && rest[0].eq_ignore_ascii_case(&b'p')
+            && rest[1].eq_ignore_ascii_case(&b'i')
+            && (rest.len() == 2 || !(rest[2].is_ascii_alphanumeric() || rest[2] == b'_'))
+        {
+            self.pos += 2;
+            return Ok(std::f64::consts::PI);
+        }
+        let start = self.pos;
+        let mut saw_digit = false;
+        while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
+            saw_digit = true;
+            self.pos += 1;
+        }
+        if self.pos < self.src.len() && self.src[self.pos] == b'.' {
+            self.pos += 1;
+            while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
+                saw_digit = true;
+                self.pos += 1;
+            }
+        }
+        if saw_digit
+            && self.pos < self.src.len()
+            && (self.src[self.pos] == b'e' || self.src[self.pos] == b'E')
+        {
+            self.pos += 1;
+            if self.pos < self.src.len() && (self.src[self.pos] == b'+' || self.src[self.pos] == b'-') {
+                self.pos += 1;
+            }
+            while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+        if !saw_digit {
+            return Err(BurgQCoreError::IncompatibleConfiguration(
+                "Invalid token in OpenQASM 3 angle literal".into(),
+            ));
+        }
+        let s = std::str::from_utf8(&self.src[start..self.pos]).map_err(|_| {
+            BurgQCoreError::IncompatibleConfiguration("Invalid UTF-8 in OpenQASM 3 angle literal".into())
+        })?;
+        let val: f64 = s.parse().map_err(|_| {
+            BurgQCoreError::IncompatibleConfiguration(format!("Invalid float '{s}' in OpenQASM 3 angle literal"))
+        })?;
+        if !val.is_finite() {
+            return Err(BurgQCoreError::NonFiniteValue {
+                context: format!("OpenQASM 3 angle literal '{s}'"),
+            });
+        }
+        Ok(val)
+    }
+}
+
 fn parse_qasm_angle_literal(s: &str) -> Result<f64, BurgQCoreError> {
-    let clean = s.trim().replace("pi", &format!("{}", std::f64::consts::PI));
-    if let Ok(v) = clean.parse::<f64>() {
-        return Ok(v);
+    let mut parser = AngleParser::new(s);
+    let val = parser.parse_expr()?;
+    parser.skip_ws();
+    if parser.pos != parser.src.len() {
+        return Err(BurgQCoreError::IncompatibleConfiguration(format!(
+            "Unable to parse OpenQASM 3 angle literal '{s}'"
+        )));
     }
-    if let Some((num, den)) = clean.split_once('/') {
-        let a = parse_qasm_angle_literal(num)?;
-        let b = parse_qasm_angle_literal(den)?;
-        return Ok(a / b);
+    Ok(val)
+}
+
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let t = s.trim();
+        if t.starts_with('(') && t.ends_with(')') {
+            let mut depth = 0i32;
+            let mut wraps_all = true;
+            for (i, ch) in t.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 && i + 1 < t.len() {
+                            wraps_all = false;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if wraps_all && depth == 0 {
+                s = &t[1..t.len() - 1];
+                continue;
+            }
+        }
+        return t;
     }
-    if let Some((l, r)) = clean.split_once('*') {
-        return Ok(parse_qasm_angle_literal(l)? * parse_qasm_angle_literal(r)?);
+}
+
+fn find_param_ref(e: &str) -> Option<(usize, usize, bool, usize)> {
+    // Match `x_<digits>`, `w_<digits>`, `x[<digits>]`, `w[<digits>]`
+    let bytes = e.as_bytes();
+    for i in 0..bytes.len() {
+        let ch = bytes[i];
+        if (ch == b'x' || ch == b'w') && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')) {
+            let is_in = ch == b'x';
+            if i + 1 < bytes.len() && bytes[i + 1] == b'_' {
+                let start = i + 2;
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end > start {
+                    if let Ok(idx) = e[start..end].parse::<usize>() {
+                        return Some((i, end, is_in, idx));
+                    }
+                }
+            } else if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                let start = i + 2;
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end > start && end < bytes.len() && bytes[end] == b']' {
+                    if let Ok(idx) = e[start..end].parse::<usize>() {
+                        return Some((i, end + 1, is_in, idx));
+                    }
+                }
+            }
+        }
     }
-    Err(BurgQCoreError::IncompatibleConfiguration(format!(
-        "Unable to parse OpenQASM 3 angle literal '{s}'"
-    )))
+    None
 }
 
 fn parse_qasm_param(
@@ -472,50 +781,45 @@ fn parse_qasm_param(
     has_weights: &mut bool,
     max_weight: &mut usize,
 ) -> Result<ParamExpr, BurgQCoreError> {
-    let e = expr.trim();
-    if let Some(idx_str) = e.strip_prefix("x_") {
-        if let Ok(idx) = idx_str.parse::<usize>() {
+    const MAX_QASM_PARAMS: usize = 1_000_000;
+    let e = strip_outer_parens(expr);
+    if let Some((start, end, is_in, idx)) = find_param_ref(e) {
+        let next = idx.checked_add(1).filter(|&v| v <= MAX_QASM_PARAMS).ok_or_else(|| {
+            BurgQCoreError::IncompatibleConfiguration(format!("Parameter index overflow in '{expr}'"))
+        })?;
+        let prefix = e[..start].trim();
+        let scale = if prefix.is_empty() {
+            1.0
+        } else if prefix == "-" {
+            -1.0
+        } else if prefix == "+" {
+            1.0
+        } else if let Some(lhs) = prefix.strip_suffix('*') {
+            parse_qasm_angle_literal(lhs.trim())?
+        } else {
+            return Err(BurgQCoreError::IncompatibleConfiguration(format!(
+                "Invalid affine scale prefix '{prefix}' in OpenQASM 3 parameter '{expr}'"
+            )));
+        };
+        let tail = e[end..].trim();
+        let offset = if tail.is_empty() {
+            0.0
+        } else if tail.starts_with('+') || tail.starts_with('-') {
+            parse_qasm_angle_literal(tail)?
+        } else {
+            return Err(BurgQCoreError::IncompatibleConfiguration(format!(
+                "Invalid affine offset suffix '{tail}' in OpenQASM 3 parameter '{expr}'"
+            )));
+        };
+        return if is_in {
             *has_inputs = true;
-            *max_input = (*max_input).max(idx + 1);
-            return Ok(ParamExpr::input(idx));
-        }
-    }
-    if let Some(idx_str) = e.strip_prefix("w_") {
-        if let Ok(idx) = idx_str.parse::<usize>() {
+            *max_input = (*max_input).max(next);
+            Ok(ParamExpr::Input { index: idx, scale, offset })
+        } else {
             *has_weights = true;
-            *max_weight = (*max_weight).max(idx + 1);
-            return Ok(ParamExpr::weight(idx));
-        }
-    }
-    if let Some(pos) = e.find("x_").or_else(|| e.find("w_")) {
-        let is_in = e[pos..].starts_with("x_");
-        let after = &e[pos + 2..];
-        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(idx) = digits.parse::<usize>() {
-            let prefix = e[..pos].trim().trim_end_matches('*').trim();
-            let scale = if prefix.is_empty() {
-                1.0
-            } else if prefix == "-" {
-                -1.0
-            } else {
-                parse_qasm_angle_literal(prefix).unwrap_or(1.0)
-            };
-            let tail = after[digits.len()..].trim();
-            let offset = if tail.is_empty() {
-                0.0
-            } else {
-                parse_qasm_angle_literal(tail.trim_start_matches('+')).unwrap_or(0.0)
-            };
-            return if is_in {
-                *has_inputs = true;
-                *max_input = (*max_input).max(idx + 1);
-                Ok(ParamExpr::Input { index: idx, scale, offset })
-            } else {
-                *has_weights = true;
-                *max_weight = (*max_weight).max(idx + 1);
-                Ok(ParamExpr::Weight { index: idx, scale, offset })
-            };
-        }
+            *max_weight = (*max_weight).max(next);
+            Ok(ParamExpr::Weight { index: idx, scale, offset })
+        };
     }
     Ok(ParamExpr::Constant(parse_qasm_angle_literal(e)?))
 }
@@ -551,5 +855,29 @@ rx(pi/2) q[2];
         assert_eq!(c.num_inputs, 1);
         assert_eq!(c.num_weights, 1);
         assert_eq!(c.gates.len(), 6);
+    }
+
+    #[test]
+    fn test_red_team_qasm3_and_observable_hardening() {
+        // Left-associative arithmetic: pi/2*3 == 1.5*pi
+        let v = parse_qasm_angle_literal("pi/2*3").unwrap();
+        assert!((v - 1.5 * std::f64::consts::PI).abs() < 1e-12);
+        // Reject division by zero
+        assert!(parse_qasm_angle_literal("1/0").is_err());
+        // Reject reversed brackets & parens without panicking
+        assert!(parse_openqasm3("qreg q]2[\nh q[0];").is_err());
+        assert!(parse_openqasm3("qubit[1] q;\nrx)0.5( q[0];").is_err());
+        assert!(parse_openqasm3("qubit[1] q;\nh q]0[;").is_err());
+        assert!(parse_openqasm3("qubit[1] q;\nh q[18446744073709551615];").is_err());
+        // Multi-statement line & array-indexed symbolic params
+        let multi = "OPENQASM 3.0;\ninput array[float[64], 2] x;\ninput array[float[64], 1] w;\nqubit[2] q;\nh q[0]; rx((2.0 * x[1] - 0.5)) q[1]; rz(w[0]) q[0];";
+        let c = parse_openqasm3(multi).unwrap();
+        assert_eq!(c.gates.len(), 3);
+        assert_eq!(c.num_inputs, 2);
+        assert_eq!(c.num_weights, 1);
+        // Observable hardening: reject consecutive signs, NaN, and duplicate qubits
+        assert!(parse_observable("--Z0").is_err());
+        assert!(parse_observable("NaN*Z0").is_err());
+        assert!(parse_observable("Z0 Z0").is_err());
     }
 }

@@ -369,63 +369,46 @@ impl MatrixProductState {
 }
 
 /// Thin Modified Gram-Schmidt QR decomposition (`M = Q * R`) with rank `k = min(rows, cols)`.
+/// Pure two-pass left-looking MGS guaranteeing machine-precision orthogonality (`Q^H Q = I`)
+/// and exact upper-triangular reconstruction (`Q * R = M`) for square, tall, and wide matrices.
 fn thin_qr_mgs(rows: usize, cols: usize, mat: &[Complex64]) -> (Vec<Complex64>, Vec<Complex64>, usize) {
     let k = rows.min(cols).max(1);
     let mut q = vec![ZERO; rows * k];
     let mut r = vec![ZERO; k * cols];
-
-    // Copy columns of M into col buffers for MGS re-orthogonalization
-    let mut v_cols: Vec<Vec<Complex64>> = (0..cols)
-        .map(|c| (0..rows).map(|row| mat[row * cols + c]).collect())
-        .collect();
-
     let mut out_k = 0usize;
+
     for c in 0..cols {
-        if out_k >= k {
-            break;
-        }
-        let mut w = v_cols[c].clone();
-        // Two-pass MGS for machine-precision orthogonality
+        let mut w: Vec<Complex64> = (0..rows).map(|row| mat[row * cols + c]).collect();
+        // Two-pass left-looking MGS: project column c onto Q[:, 0..out_k]
         for _pass in 0..2 {
             for j in 0..out_k {
                 let mut proj = ZERO;
                 for row in 0..rows {
                     proj += q[row * k + j].conj() * w[row];
                 }
-                if _pass == 0 {
-                    r[j * cols + c] = proj;
-                } else {
-                    r[j * cols + c] += proj;
-                }
+                r[j * cols + c] += proj;
                 for row in 0..rows {
                     w[row] -= proj * q[row * k + j];
                 }
             }
         }
-        let nsq: f64 = w.iter().map(|z| z.norm_sqr()).sum();
-        let norm = nsq.sqrt();
-        if norm > 1e-14 {
-            r[out_k * cols + c] = Complex64::new(norm, 0.0);
-            let inv = 1.0 / norm;
-            for row in 0..rows {
-                q[row * k + out_k] = w[row] * inv;
-            }
-            // Project remaining columns onto new basis vector
-            for nc in (c + 1)..cols {
-                let mut proj = ZERO;
+        if out_k < k {
+            let nsq: f64 = w.iter().map(|z| z.norm_sqr()).sum();
+            let norm = nsq.sqrt();
+            if norm > 1e-14 {
+                r[out_k * cols + c] = Complex64::new(norm, 0.0);
+                let inv = 1.0 / norm;
                 for row in 0..rows {
-                    proj += q[row * k + out_k].conj() * v_cols[nc][row];
+                    q[row * k + out_k] = w[row] * inv;
                 }
-                r[out_k * cols + nc] = proj;
-                for row in 0..rows {
-                    v_cols[nc][row] -= proj * q[row * k + out_k];
-                }
+                out_k += 1;
             }
-            out_k += 1;
         }
     }
     if out_k == 0 {
-        q[0] = ONE;
+        if rows > 0 {
+            q[0] = ONE;
+        }
         return (
             (0..rows).map(|row| q[row * k]).collect(),
             vec![ZERO; cols],
@@ -674,6 +657,7 @@ pub fn simulate_mps_expectation(
     max_bond_dim: usize,
     cutoff: f64,
 ) -> Result<Vec<f64>, BurgQCoreError> {
+    circuit.validate()?;
     if circuit.num_qubits == 0 || circuit.num_qubits > MAX_MPS_QUBITS {
         return Err(BurgQCoreError::IncompatibleConfiguration(format!(
             "MPS supports 1..={MAX_MPS_QUBITS} qubits, got {}",
@@ -752,6 +736,29 @@ pub fn execute_mps_batch_vjp(
     cutoff: f64,
     seed: u64,
 ) -> Result<MpsVjpOutput, BurgQCoreError> {
+    circuit.validate()?;
+    method.validate()?;
+    if batch_inputs.len() != grad_outputs.len() {
+        return Err(BurgQCoreError::ShapeMismatch(format!(
+            "batch_inputs len ({}) != grad_outputs len ({})",
+            batch_inputs.len(),
+            grad_outputs.len()
+        )));
+    }
+    for (bi, go) in grad_outputs.iter().enumerate() {
+        if go.len() != circuit.observables.len() {
+            return Err(BurgQCoreError::ShapeMismatch(format!(
+                "grad_outputs[{bi}] len ({}) != num_observables ({})",
+                go.len(),
+                circuit.observables.len()
+            )));
+        }
+        if go.iter().any(|v| !v.is_finite()) {
+            return Err(BurgQCoreError::NonFiniteValue {
+                context: format!("MPS grad_outputs[{bi}]"),
+            });
+        }
+    }
     let start = Instant::now();
     let c_pos_1 = (std::f64::consts::SQRT_2 + 1.0) / (4.0 * std::f64::consts::SQRT_2);
     let c_pos_2 = -(std::f64::consts::SQRT_2 - 1.0) / (4.0 * std::f64::consts::SQRT_2);
@@ -1020,5 +1027,83 @@ mod tests {
         #[cfg(not(debug_assertions))]
         assert!(ms < 1000.0, "64q MPS release took {ms:.2} ms");
         let _ = ms;
+    }
+
+    #[test]
+    fn test_thin_qr_mgs_exact_factorization() {
+        let cases: Vec<(usize, usize, Vec<Complex64>)> = vec![
+            // Non-orthogonal square matrix (failed in v3.0.2!)
+            (
+                2,
+                2,
+                vec![
+                    Complex64::new(1.0, 0.0),
+                    Complex64::new(1.0, 0.0),
+                    Complex64::new(0.0, 0.0),
+                    Complex64::new(1.0, 0.0),
+                ],
+            ),
+            // Wide complex matrix (rows < cols)
+            (
+                2,
+                4,
+                vec![
+                    Complex64::new(1.0, 0.5),
+                    Complex64::new(-0.3, 0.2),
+                    Complex64::new(2.0, -1.0),
+                    Complex64::new(0.7, 0.4),
+                    Complex64::new(0.2, -0.8),
+                    Complex64::new(1.5, 0.1),
+                    Complex64::new(-0.6, 0.9),
+                    Complex64::new(0.3, -0.5),
+                ],
+            ),
+            // Tall complex matrix (rows > cols)
+            (
+                4,
+                2,
+                vec![
+                    Complex64::new(1.0, 0.2),
+                    Complex64::new(0.5, -0.4),
+                    Complex64::new(-0.3, 0.7),
+                    Complex64::new(0.9, 0.1),
+                    Complex64::new(0.4, -0.6),
+                    Complex64::new(-0.8, 0.3),
+                    Complex64::new(0.2, 0.5),
+                    Complex64::new(1.1, -0.2),
+                ],
+            ),
+        ];
+        for (rows, cols, mat) in cases {
+            let (q, r, rank) = thin_qr_mgs(rows, cols, &mat);
+            // Verify Q * R == mat
+            for i in 0..rows {
+                for j in 0..cols {
+                    let mut acc = ZERO;
+                    for p in 0..rank {
+                        acc += q[i * rank + p] * r[p * cols + j];
+                    }
+                    assert!(
+                        (acc - mat[i * cols + j]).norm() < 1e-12,
+                        "Q*R mismatch at ({i},{j}) for {rows}x{cols}: got {acc}, expected {}",
+                        mat[i * cols + j]
+                    );
+                }
+            }
+            // Verify Q^H * Q == I_rank
+            for a in 0..rank {
+                for b in 0..rank {
+                    let mut ip = ZERO;
+                    for i in 0..rows {
+                        ip += q[i * rank + a].conj() * q[i * rank + b];
+                    }
+                    let target = if a == b { ONE } else { ZERO };
+                    assert!(
+                        (ip - target).norm() < 1e-12,
+                        "Q^H Q mismatch at ({a},{b}) for {rows}x{cols}: {ip}"
+                    );
+                }
+            }
+        }
     }
 }

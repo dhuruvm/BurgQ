@@ -11,7 +11,6 @@
 
 use burgq_core::BurgQCoreError;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -33,6 +32,8 @@ const V2_PREFIX_LEN: usize = 8 + 4 + 4 + 8 + 32; // 56 bytes
 // BQCKPT03 prefix: MAGIC(8) | VER(4) | FLAGS(4) | HDR_LEN(8) | SHA256(32) | PUBKEY(32) | SIG(64) = 152 bytes
 const V3_PREFIX_LEN: usize = V2_PREFIX_LEN + 32 + 64;
 const FLAG_ED25519_SIGNED: u32 = 1;
+const FLAG_PREFIX_AUTH: u32 = 2;
+const KNOWN_V3_FLAGS: u32 = FLAG_ED25519_SIGNED | FLAG_PREFIX_AUTH;
 const MAX_HEADER_BYTES: u64 = 64 * 1024 * 1024;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -259,7 +260,7 @@ pub fn save_checkpoint_v2(
     Ok(digest_hex)
 }
 
-/// Save a hardened **`BQCKPT03`** checkpoint with optional Ed25519 signature over the SHA-256 digest.
+/// Save a hardened **`BQCKPT03`** checkpoint with prefix-authenticated SHA-256 and optional Ed25519 signature.
 pub fn save_checkpoint_v3(
     path: impl AsRef<Path>,
     header_json: &str,
@@ -273,21 +274,32 @@ pub fn save_checkpoint_v3(
     let pad_len = (64 - (header_end % 64)) % 64;
     let pad = vec![0u8; pad_len];
 
+    let flags: u32 = FLAG_PREFIX_AUTH
+        | if signing_key_hex.is_some() {
+            FLAG_ED25519_SIGNED
+        } else {
+            0
+        };
+
     let mut hasher = Sha256::new();
+    hasher.update(CHECKPOINT_MAGIC_V3);
+    hasher.update(CHECKPOINT_VERSION_V3.to_le_bytes());
+    hasher.update(flags.to_le_bytes());
+    hasher.update((header_bytes.len() as u64).to_le_bytes());
     hasher.update(header_bytes);
     hasher.update(&pad);
     hasher.update(data_region);
     let digest = hasher.finalize();
     let digest_hex = hex::encode(digest);
 
-    let (flags, pub_bytes, sig_bytes, pub_hex_opt) = if let Some(sk_hex) = signing_key_hex {
+    let (pub_bytes, sig_bytes, pub_hex_opt) = if let Some(sk_hex) = signing_key_hex {
         let sk_raw = decode_hex_fixed::<32>(sk_hex, "Ed25519 signing key")?;
         let sk = SigningKey::from_bytes(&sk_raw);
         let pk = sk.verifying_key();
         let sig = sk.sign(&digest);
-        (FLAG_ED25519_SIGNED, pk.to_bytes(), sig.to_bytes(), Some(hex::encode(pk.to_bytes())))
+        (pk.to_bytes(), sig.to_bytes(), Some(hex::encode(pk.to_bytes())))
     } else {
-        (0u32, [0u8; 32], [0u8; 64], None)
+        ([0u8; 32], [0u8; 64], None)
     };
 
     if let Some(parent) = path.as_ref().parent() {
@@ -375,18 +387,28 @@ pub fn inspect_checkpoint_any(
         )));
     }
     let flags = u32::from_le_bytes(prefix[12..16].try_into().unwrap());
+    if (!is_v3 && flags != 0) || (is_v3 && (flags & !KNOWN_V3_FLAGS) != 0) {
+        return Err(BurgQCoreError::IntegrityError(format!(
+            "Unsupported or tampered checkpoint flags: 0x{flags:08x}"
+        )));
+    }
     let header_len_u64 = u64::from_le_bytes(prefix[16..24].try_into().unwrap());
     let header_end = (prefix_len as u64)
         .checked_add(header_len_u64)
         .ok_or_else(|| BurgQCoreError::IntegrityError("Header length integer overflow".into()))?;
-    if header_len_u64 > MAX_HEADER_BYTES || header_end > file_size {
+    let pad_len = ((64 - (header_end % 64)) % 64) as usize;
+    let data_offset = header_end
+        .checked_add(pad_len as u64)
+        .ok_or_else(|| BurgQCoreError::IntegrityError("Data offset integer overflow".into()))?;
+    if header_len_u64 > MAX_HEADER_BYTES || data_offset > file_size {
         return Err(BurgQCoreError::IntegrityError("Invalid checkpoint header length".into()));
     }
     let header_len = header_len_u64 as usize;
     let expected_digest = &prefix[24..56];
 
+    let is_signed = is_v3 && (flags & FLAG_ED25519_SIGNED) != 0;
     let mut signer_hex: Option<String> = None;
-    if is_v3 && (flags & FLAG_ED25519_SIGNED) != 0 {
+    if is_signed {
         let pk_bytes: [u8; 32] = prefix[56..88].try_into().unwrap();
         let sig_bytes: [u8; 64] = prefix[88..152].try_into().unwrap();
         let vk = VerifyingKey::from_bytes(&pk_bytes)
@@ -413,14 +435,29 @@ pub fn inspect_checkpoint_any(
     let mut header_bytes = vec![0u8; header_len];
     file.read_exact(&mut header_bytes)
         .map_err(|e| BurgQCoreError::IoError(format!("Failed to read header JSON: {e}")))?;
+    let mut pad_bytes = vec![0u8; pad_len];
+    if pad_len > 0 {
+        file.read_exact(&mut pad_bytes)
+            .map_err(|e| BurgQCoreError::IoError(format!("Failed to read header padding: {e}")))?;
+        if pad_bytes.iter().any(|&b| b != 0) {
+            return Err(BurgQCoreError::IntegrityError(
+                "Non-zero bytes in checkpoint header alignment padding".into(),
+            ));
+        }
+    }
     let header_json = std::str::from_utf8(&header_bytes)
         .map_err(|e| BurgQCoreError::SerializationError(format!("Invalid UTF-8 header JSON: {e}")))?
         .to_string();
 
-    let digest_hex = if verify_hash {
-        file.seek(SeekFrom::Start(prefix_len as u64))
-            .map_err(|e| BurgQCoreError::IoError(format!("Seek failed: {e}")))?;
+    // Always verify full payload SHA-256 whenever Ed25519 signing or expected_pubkey_hex is active
+    let effective_verify_hash = verify_hash || expected_pubkey_hex.is_some() || is_signed;
+    let digest_hex = if effective_verify_hash {
         let mut hasher = Sha256::new();
+        if is_v3 && (flags & FLAG_PREFIX_AUTH) != 0 {
+            hasher.update(&prefix[0..24]);
+        }
+        hasher.update(&header_bytes);
+        hasher.update(&pad_bytes);
         let mut chunk = [0u8; 65536];
         loop {
             let n = file
@@ -446,7 +483,7 @@ pub fn inspect_checkpoint_any(
     Ok((magic_str.into(), header_json, digest_hex, file_size, signer_hex))
 }
 
-/// Memory-mapped verification & slice load for `BQCKPT02` / `BQCKPT03` (avoids intermediate heap copy).
+/// Streaming single-FD verification & load for `BQCKPT02` / `BQCKPT03`.
 pub fn load_checkpoint_v2(
     path: impl AsRef<Path>,
 ) -> Result<(String, Vec<u8>, String), BurgQCoreError> {
@@ -454,35 +491,135 @@ pub fn load_checkpoint_v2(
     Ok((hdr, data, digest))
 }
 
-/// Verify and load `BQCKPT02` or `BQCKPT03` via `memmap2::Mmap` with optional Ed25519 pubkey pinning.
+/// Single-FD streaming verify & load for `BQCKPT02` / `BQCKPT03` with optional Ed25519 pubkey pinning.
+/// Eliminates double-open TOCTOU races and `unsafe` mmap SIGBUS hazards.
 pub fn load_checkpoint_v3(
     path: impl AsRef<Path>,
     expected_pubkey_hex: Option<&str>,
 ) -> Result<(String, Vec<u8>, String, Option<String>), BurgQCoreError> {
-    let (magic, header_json, digest_hex, _, signer_hex) =
-        inspect_checkpoint_any(path.as_ref(), true, expected_pubkey_hex)?;
-    let prefix_len = if magic == "BQCKPT03" { V3_PREFIX_LEN } else { V2_PREFIX_LEN };
-    let header_end = prefix_len
-        .checked_add(header_json.len())
-        .ok_or_else(|| BurgQCoreError::IntegrityError("header_end overflow".into()))?;
-    let pad_len = (64 - (header_end % 64)) % 64;
-    let data_offset = header_end
-        .checked_add(pad_len)
-        .ok_or_else(|| BurgQCoreError::IntegrityError("data_offset overflow".into()))?;
-
-    let file = fs::File::open(path.as_ref())
-        .map_err(|e| BurgQCoreError::IoError(format!("Failed to open checkpoint data: {e}")))?;
-    // Safety: file is verified immutable during call; Mmap provides zero-copy OS page access.
-    let mmap = unsafe {
-        Mmap::map(&file)
-            .map_err(|e| BurgQCoreError::IoError(format!("Failed to mmap checkpoint: {e}")))?
-    };
-    if data_offset > mmap.len() {
+    let mut file = fs::File::open(path.as_ref())
+        .map_err(|e| BurgQCoreError::IoError(format!("Failed to open checkpoint: {e}")))?;
+    let file_size = file
+        .metadata()
+        .map_err(|e| BurgQCoreError::IoError(format!("Failed to stat checkpoint: {e}")))?
+        .len();
+    if file_size < V2_PREFIX_LEN as u64 {
         return Err(BurgQCoreError::IntegrityError(
-            "Checkpoint data offset exceeds file size".into(),
+            "Checkpoint file is truncated (< 56-byte header)".into(),
         ));
     }
-    Ok((header_json, mmap[data_offset..].to_vec(), digest_hex, signer_hex))
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic)
+        .map_err(|e| BurgQCoreError::IoError(format!("Failed to read magic: {e}")))?;
+    let is_v3 = &magic == CHECKPOINT_MAGIC_V3;
+    let is_v2 = &magic == CHECKPOINT_MAGIC_V2;
+    if !is_v2 && !is_v3 {
+        return Err(BurgQCoreError::IntegrityError(format!(
+            "Unsupported checkpoint magic header (expected BQCKPT02/BQCKPT03, got {:?})",
+            String::from_utf8_lossy(&magic)
+        )));
+    }
+    let prefix_len = if is_v3 { V3_PREFIX_LEN } else { V2_PREFIX_LEN };
+    if file_size < prefix_len as u64 {
+        return Err(BurgQCoreError::IntegrityError(
+            "Checkpoint file is truncated below prefix length".into(),
+        ));
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| BurgQCoreError::IoError(format!("Seek failed: {e}")))?;
+    let mut prefix = vec![0u8; prefix_len];
+    file.read_exact(&mut prefix)
+        .map_err(|e| BurgQCoreError::IoError(format!("Failed to read header prefix: {e}")))?;
+
+    let version = u32::from_le_bytes(prefix[8..12].try_into().unwrap());
+    let expected_ver = if is_v3 { CHECKPOINT_VERSION_V3 } else { CHECKPOINT_VERSION_V2 };
+    if version != expected_ver {
+        return Err(BurgQCoreError::IntegrityError(format!(
+            "Unsupported checkpoint version {version} (expected {expected_ver})"
+        )));
+    }
+    let flags = u32::from_le_bytes(prefix[12..16].try_into().unwrap());
+    if (!is_v3 && flags != 0) || (is_v3 && (flags & !KNOWN_V3_FLAGS) != 0) {
+        return Err(BurgQCoreError::IntegrityError(format!(
+            "Unsupported or tampered checkpoint flags: 0x{flags:08x}"
+        )));
+    }
+    let header_len_u64 = u64::from_le_bytes(prefix[16..24].try_into().unwrap());
+    let header_end = (prefix_len as u64)
+        .checked_add(header_len_u64)
+        .ok_or_else(|| BurgQCoreError::IntegrityError("Header length integer overflow".into()))?;
+    let pad_len = ((64 - (header_end % 64)) % 64) as usize;
+    let data_offset = header_end
+        .checked_add(pad_len as u64)
+        .ok_or_else(|| BurgQCoreError::IntegrityError("Data offset integer overflow".into()))?;
+    if header_len_u64 > MAX_HEADER_BYTES || data_offset > file_size {
+        return Err(BurgQCoreError::IntegrityError("Invalid checkpoint header length".into()));
+    }
+    let expected_digest = &prefix[24..56];
+
+    let is_signed = is_v3 && (flags & FLAG_ED25519_SIGNED) != 0;
+    let mut signer_hex: Option<String> = None;
+    if is_signed {
+        let pk_bytes: [u8; 32] = prefix[56..88].try_into().unwrap();
+        let sig_bytes: [u8; 64] = prefix[88..152].try_into().unwrap();
+        let vk = VerifyingKey::from_bytes(&pk_bytes)
+            .map_err(|e| BurgQCoreError::IntegrityError(format!("Invalid Ed25519 pubkey: {e}")))?;
+        let sig = Signature::from_bytes(&sig_bytes);
+        vk.verify(expected_digest, &sig).map_err(|_| {
+            BurgQCoreError::IntegrityError("Ed25519 signature verification failed; checkpoint tampered".into())
+        })?;
+        let pk_hex = hex::encode(pk_bytes);
+        if let Some(exp_pk) = expected_pubkey_hex {
+            if !pk_hex.eq_ignore_ascii_case(exp_pk.trim()) {
+                return Err(BurgQCoreError::IntegrityError(
+                    "Ed25519 signer public key does not match trusted expected key".into(),
+                ));
+            }
+        }
+        signer_hex = Some(pk_hex);
+    } else if expected_pubkey_hex.is_some() {
+        return Err(BurgQCoreError::IntegrityError(
+            "Checkpoint is unsigned, but trusted Ed25519 pubkey verification was required".into(),
+        ));
+    }
+
+    let mut header_bytes = vec![0u8; header_len_u64 as usize];
+    file.read_exact(&mut header_bytes)
+        .map_err(|e| BurgQCoreError::IoError(format!("Failed to read header JSON: {e}")))?;
+    let mut pad_bytes = vec![0u8; pad_len];
+    if pad_len > 0 {
+        file.read_exact(&mut pad_bytes)
+            .map_err(|e| BurgQCoreError::IoError(format!("Failed to read header padding: {e}")))?;
+        if pad_bytes.iter().any(|&b| b != 0) {
+            return Err(BurgQCoreError::IntegrityError(
+                "Non-zero bytes in checkpoint header alignment padding".into(),
+            ));
+        }
+    }
+    let header_json = std::str::from_utf8(&header_bytes)
+        .map_err(|e| BurgQCoreError::SerializationError(format!("Invalid UTF-8 header JSON: {e}")))?
+        .to_string();
+
+    let remaining_est = usize::try_from(file_size - data_offset).unwrap_or(0);
+    let mut data_region = Vec::with_capacity(remaining_est);
+    file.read_to_end(&mut data_region)
+        .map_err(|e| BurgQCoreError::IoError(format!("Failed to read checkpoint payload: {e}")))?;
+
+    let mut hasher = Sha256::new();
+    if is_v3 && (flags & FLAG_PREFIX_AUTH) != 0 {
+        hasher.update(&prefix[0..24]);
+    }
+    hasher.update(&header_bytes);
+    hasher.update(&pad_bytes);
+    hasher.update(&data_region);
+    let actual = hasher.finalize();
+    if actual.as_slice() != expected_digest {
+        return Err(BurgQCoreError::IntegrityError(
+            "SHA-256 checksum mismatch; checkpoint is corrupted or tampered".into(),
+        ));
+    }
+    let digest_hex = hex::encode(actual);
+    Ok((header_json, data_region, digest_hex, signer_hex))
 }
 
 /// Convert IEEE-754 `f32` to IEEE-754 binary16 (`f16` bits as `u16`).
@@ -490,8 +627,16 @@ pub fn load_checkpoint_v3(
 pub fn f32_to_f16_bits(val: f32) -> u16 {
     let bits = val.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+    let raw_exp = ((bits >> 23) & 0xFF) as i32;
     let mant = bits & 0x007F_FFFF;
+    if raw_exp == 0xFF {
+        return if mant != 0 {
+            sign | 0x7E00 | ((mant >> 13) as u16)
+        } else {
+            sign | 0x7C00
+        };
+    }
+    let exp = raw_exp - 127 + 15;
     if exp <= 0 {
         if exp < -10 {
             return sign;
@@ -499,11 +644,16 @@ pub fn f32_to_f16_bits(val: f32) -> u16 {
         let m = (mant | 0x0080_0000) >> (1 - exp);
         sign | (((m + 0x0000_1000) >> 13) as u16)
     } else if exp >= 31 {
-        sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 }
+        sign | 0x7C00
     } else {
         let rounded = mant + 0x0000_1000;
         if rounded >= 0x0080_0000 {
-            sign | (((exp + 1) as u16) << 10)
+            let next_exp = exp + 1;
+            if next_exp >= 31 {
+                sign | 0x7C00
+            } else {
+                sign | ((next_exp as u16) << 10)
+            }
         } else {
             sign | ((exp as u16) << 10) | ((rounded >> 13) as u16)
         }
@@ -533,6 +683,14 @@ fn f16_bits_to_f32(h: u16) -> f32 {
 /// Returns `(encoded_bytes, ggml_type_id)`.
 pub fn quantize_ggml_f32(data: &[f32], qtype: &str) -> Result<(Vec<u8>, u32), BurgQCoreError> {
     let qt = qtype.to_ascii_lowercase();
+    if matches!(qt.as_str(), "q8_0" | "q4_k" | "q4_k_m" | "q5_k" | "q5_k_m" | "q6_k")
+        && data.iter().any(|v| !v.is_finite())
+    {
+        return Err(BurgQCoreError::NonFiniteValue {
+            context: format!("quantize_ggml_f32({qt})"),
+        });
+    }
+    let f16_min_pos = f16_bits_to_f32(0x0001);
     match qt.as_str() {
         "f32" => {
             let mut out = Vec::with_capacity(data.len() * 4);
@@ -599,8 +757,16 @@ pub fn quantize_ggml_f32(data: &[f32], qtype: &str) -> Result<(Vec<u8>, u32), Bu
                     max_scale = max_scale.max(sc);
                     max_min = max_min.max(mn_pos);
                 }
-                let d_bits = f32_to_f16_bits(if max_scale > 0.0 { max_scale / 63.0 } else { 0.0 });
-                let dmin_bits = f32_to_f16_bits(if max_min > 0.0 { max_min / 63.0 } else { 0.0 });
+                let d_bits = f32_to_f16_bits(if max_scale > 0.0 {
+                    (max_scale / 63.0).max(f16_min_pos)
+                } else {
+                    0.0
+                });
+                let dmin_bits = f32_to_f16_bits(if max_min > 0.0 {
+                    (max_min / 63.0).max(f16_min_pos)
+                } else {
+                    0.0
+                });
                 let d = f16_bits_to_f32(d_bits);
                 let dmin = f16_bits_to_f32(dmin_bits);
                 let mut sc_q = [0u8; 8];
@@ -667,8 +833,16 @@ pub fn quantize_ggml_f32(data: &[f32], qtype: &str) -> Result<(Vec<u8>, u32), Bu
                     max_scale = max_scale.max(sc);
                     max_min = max_min.max(mn_pos);
                 }
-                let d_bits = f32_to_f16_bits(if max_scale > 0.0 { max_scale / 63.0 } else { 0.0 });
-                let dmin_bits = f32_to_f16_bits(if max_min > 0.0 { max_min / 63.0 } else { 0.0 });
+                let d_bits = f32_to_f16_bits(if max_scale > 0.0 {
+                    (max_scale / 63.0).max(f16_min_pos)
+                } else {
+                    0.0
+                });
+                let dmin_bits = f32_to_f16_bits(if max_min > 0.0 {
+                    (max_min / 63.0).max(f16_min_pos)
+                } else {
+                    0.0
+                });
                 let d = f16_bits_to_f32(d_bits);
                 let dmin = f16_bits_to_f32(dmin_bits);
                 let mut sc_q = [0u8; 8];
@@ -737,7 +911,11 @@ pub fn quantize_ggml_f32(data: &[f32], qtype: &str) -> Result<(Vec<u8>, u32), Bu
                     *slot = sc;
                     max_abs_sc = max_abs_sc.max(sc);
                 }
-                let d_bits = f32_to_f16_bits(if max_abs_sc > 0.0 { max_abs_sc / 127.0 } else { 0.0 });
+                let d_bits = f32_to_f16_bits(if max_abs_sc > 0.0 {
+                    (max_abs_sc / 127.0).max(f16_min_pos)
+                } else {
+                    0.0
+                });
                 let d = f16_bits_to_f32(d_bits);
                 let mut sc_i8 = [0i8; 16];
                 for j in 0..16 {
@@ -757,7 +935,7 @@ pub fn quantize_ggml_f32(data: &[f32], qtype: &str) -> Result<(Vec<u8>, u32), Bu
                         let s2 = d * (sc_i8[sc_off + is + 4] as f32);
                         let s3 = d * (sc_i8[sc_off + is + 6] as f32);
                         let q = |v: f32, s: f32| -> u8 {
-                            if s.abs() < 1e-12 {
+                            if s == 0.0 {
                                 32
                             } else {
                                 ((v / s).round() + 32.0).clamp(0.0, 63.0) as u8
@@ -945,5 +1123,44 @@ mod tests {
         }
         let corr = cov / (vx.sqrt() * vy.sqrt());
         assert!(corr > 0.99, "Q4_K correlation too low on std=0.01 weights: {corr}");
+    }
+
+    #[test]
+    fn test_red_team_f16_overflow_ggml_nan_and_bqckpt03_prefix_auth() {
+        // Finite f32 overflow must become +/-Inf (0x7C00 / 0xFC00), NEVER NaN (0x7E00)
+        assert_eq!(f32_to_f16_bits(100_000.0), 0x7C00);
+        assert_eq!(f32_to_f16_bits(-100_000.0), 0xFC00);
+        assert_eq!(f32_to_f16_bits(f32::INFINITY), 0x7C00);
+        assert!((f32_to_f16_bits(f32::NAN) & 0x7C00) == 0x7C00 && (f32_to_f16_bits(f32::NAN) & 0x03FF) != 0);
+
+        // Non-finite weights must be rejected by GGML block quantizers
+        let bad = vec![0.1f32, f32::NAN, 0.2f32];
+        assert!(quantize_ggml_f32(&bad, "q4_k_m").is_err());
+        assert!(quantize_ggml_f32(&[f32::INFINITY; 32], "q8_0").is_err());
+
+        // Small-scale q6_k block must not collapse d to zero
+        let tiny = vec![1e-4f32; 256];
+        let (q6_bytes, _) = quantize_ggml_f32(&tiny, "q6_k").unwrap();
+        let d_bits = u16::from_le_bytes([q6_bytes[208], q6_bytes[209]]);
+        assert!(d_bits != 0, "q6_k scale underflowed to zero on 1e-4 block");
+
+        // BQCKPT03 must reject tampered prefix flags and verify_hash=false forgery on signed files
+        let tmp = std::env::temp_dir().join("burgq_test_rt_v3_prefix.bqckpt");
+        let (sk_hex, pk_hex) = generate_ed25519_keypair();
+        save_checkpoint_v3(&tmp, r#"{"ok":1}"#, b"PAYLOAD_1234", Some(&sk_hex)).unwrap();
+        // Tamper body and test inspect_checkpoint_any(verify_hash=false, Some(pk_hex))
+        let mut raw = fs::read(&tmp).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xFF;
+        fs::write(&tmp, &raw).unwrap();
+        assert!(inspect_checkpoint_any(&tmp, false, Some(&pk_hex)).is_err());
+        assert!(inspect_checkpoint_any(&tmp, false, None).is_err());
+
+        // Restore body and tamper FLAG_PREFIX_AUTH bit -> must fail SHA-256
+        raw[last] ^= 0xFF;
+        raw[12] &= !(FLAG_PREFIX_AUTH as u8);
+        fs::write(&tmp, &raw).unwrap();
+        assert!(load_checkpoint_v3(&tmp, Some(&pk_hex)).is_err());
+        let _ = fs::remove_file(&tmp);
     }
 }

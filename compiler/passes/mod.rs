@@ -299,13 +299,14 @@ fn const_gate_u2(g: &GateOp) -> Option<[[C64; 2]; 2]> {
 }
 
 /// Decompose a 2x2 unitary matrix `U` into `Rz(lambda) -> Ry(theta) -> Rz(phi)` (circuit order).
+/// Matrix convention: `U_su2 = Rz(phi) * Ry(theta) * Rz(lambda)` with `det(U_su2) = +1`:
+///   a = e^{-i(phi+lambda)/2} cos(theta/2),  c = e^{i(phi-lambda)/2} sin(theta/2),  d = a*.
 fn decompose_zyz(u: [[C64; 2]; 2], q: usize) -> Vec<GateOp> {
     // Normalize global phase so det(U_su2) = +1
     let det = c_add(c_mul(u[0][0], u[1][1]), (-c_mul(u[0][1], u[1][0]).0, -c_mul(u[0][1], u[1][0]).1));
     let phase = -0.5 * c_arg(det);
     let ph = (phase.cos(), phase.sin());
     let a = c_mul(u[0][0], ph);
-    let b = c_mul(u[0][1], ph);
     let c = c_mul(u[1][0], ph);
     let d = c_mul(u[1][1], ph);
 
@@ -314,13 +315,13 @@ fn decompose_zyz(u: [[C64; 2]; 2], q: usize) -> Vec<GateOp> {
     let theta = 2.0 * abs_c.atan2(abs_a);
 
     let (phi, lambda) = if abs_a < 1e-12 {
-        (0.0, c_arg(c) - c_arg(b) + std::f64::consts::PI)
+        (0.0, -2.0 * c_arg(c))
     } else if abs_c < 1e-12 {
-        (c_arg(d) - c_arg(a), 0.0)
+        (2.0 * c_arg(d), 0.0)
     } else {
-        let sum = c_arg(d) - c_arg(a);
-        let diff = c_arg(c) - c_arg(b);
-        (0.5 * (sum + diff), 0.5 * (sum - diff))
+        let alpha = -c_arg(a);
+        let beta = c_arg(c);
+        (alpha + beta, alpha - beta)
     };
 
     let mut out = Vec::with_capacity(3);
@@ -391,6 +392,9 @@ pub fn route_circuit_sabre(
 ) -> Result<(CircuitSpec, Vec<usize>), BurgQCoreError> {
     circuit.validate()?;
     let n_v = circuit.num_qubits;
+    if num_physical_qubits > burgq_core::MAX_CLIFFORD_QUBITS {
+        return Err(BurgQCoreError::InvalidQubitCount(num_physical_qubits));
+    }
     if num_physical_qubits < n_v {
         return Err(BurgQCoreError::IncompatibleConfiguration(format!(
             "Circuit requires {n_v} qubits, topology has only {num_physical_qubits}"
@@ -733,6 +737,8 @@ fn try_merge_rotations(a: &GateOp, b: &GateOp) -> Option<GateOp> {
     }
 }
 
+const MAX_FOLDED_GATES: usize = 1_000_000;
+
 /// Global unitary folding for Zero-Noise Extrapolation (ZNE):
 ///   U -> U * (U^dagger * U)^((scale_factor - 1) / 2)
 /// Preserves exact noiseless semantics while scaling gate depth & hardware noise by `scale_factor`.
@@ -750,7 +756,17 @@ pub fn fold_circuit_unitary(
         return Ok(circuit.clone());
     }
     let folds = (scale_factor - 1) / 2;
-    let mut folded_gates = Vec::with_capacity(circuit.gates.len() * scale_factor);
+    let total_gates = circuit
+        .gates
+        .len()
+        .checked_mul(scale_factor)
+        .filter(|&n| n <= MAX_FOLDED_GATES)
+        .ok_or_else(|| {
+            BurgQCoreError::IncompatibleConfiguration(format!(
+                "Unitary folding scale_factor={scale_factor} exceeds maximum folded gate budget ({MAX_FOLDED_GATES})"
+            ))
+        })?;
+    let mut folded_gates = Vec::with_capacity(total_gates);
     folded_gates.extend(circuit.gates.iter().cloned());
 
     let inverse_gates: Vec<GateOp> = circuit
@@ -784,9 +800,9 @@ pub fn fold_circuit_fractional(
     scale_factor: f64,
 ) -> Result<CircuitSpec, BurgQCoreError> {
     circuit.validate()?;
-    if !scale_factor.is_finite() || scale_factor < 1.0 {
+    if !scale_factor.is_finite() || scale_factor < 1.0 || scale_factor > MAX_FOLDED_GATES as f64 {
         return Err(BurgQCoreError::IncompatibleConfiguration(format!(
-            "Fractional folding scale_factor must be finite and >= 1.0, got {scale_factor}"
+            "Fractional folding scale_factor must be finite and in [1.0, {MAX_FOLDED_GATES}], got {scale_factor}"
         )));
     }
     let full_folds = ((scale_factor - 1.0) / 2.0).floor() as usize;
@@ -794,7 +810,18 @@ pub fn fold_circuit_fractional(
     let n_gates = circuit.gates.len();
     let tail_count = ((rem_frac * n_gates as f64).round() as usize).min(n_gates);
 
-    let mut folded_gates = Vec::with_capacity(n_gates * (1 + 2 * full_folds) + 2 * tail_count);
+    let total_gates = full_folds
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(1))
+        .and_then(|mult| n_gates.checked_mul(mult))
+        .and_then(|base| tail_count.checked_mul(2).and_then(|t| base.checked_add(t)))
+        .filter(|&n| n <= MAX_FOLDED_GATES)
+        .ok_or_else(|| {
+            BurgQCoreError::IncompatibleConfiguration(format!(
+                "Fractional folding scale_factor={scale_factor} exceeds maximum folded gate budget ({MAX_FOLDED_GATES})"
+            ))
+        })?;
+    let mut folded_gates = Vec::with_capacity(total_gates);
     let inverse_gates: Vec<GateOp> = circuit.gates.iter().rev().map(invert_gate).collect();
 
     // Base circuit with local folding on the last `tail_count` gates
@@ -929,5 +956,55 @@ mod tests {
         assert_eq!(f5.gates.len(), 20);
         assert!(fold_circuit_unitary(&c, 2).is_err());
         assert!(fold_circuit_unitary(&c, 0).is_err());
+        assert!(fold_circuit_fractional(&c, 1e100).is_err());
+    }
+
+    #[test]
+    fn test_decompose_zyz_exact_su2_fidelity() {
+        let cases: Vec<Vec<GateOp>> = vec![
+            // H * T * H = Rx(pi/4) up to global phase
+            vec![
+                GateOp::fixed_1q(GateKind::H, 0),
+                GateOp::fixed_1q(GateKind::T, 0),
+                GateOp::fixed_1q(GateKind::H, 0),
+            ],
+            // Boundary |a| == 0 (X, Y)
+            vec![
+                GateOp::fixed_1q(GateKind::Z, 0),
+                GateOp::fixed_1q(GateKind::X, 0),
+                GateOp::fixed_1q(GateKind::Z, 0),
+            ],
+            // General 4-gate run
+            vec![
+                GateOp::fixed_1q(GateKind::S, 0),
+                GateOp::fixed_1q(GateKind::H, 0),
+                GateOp::fixed_1q(GateKind::T, 0),
+                GateOp::param_1q(GateKind::Rx, 0, ParamExpr::Constant(0.73)),
+            ],
+        ];
+        for seq in cases {
+            let mut target = [[(1.0, 0.0), (0.0, 0.0)], [(0.0, 0.0), (1.0, 0.0)]];
+            for g in &seq {
+                target = u2_mul(const_gate_u2(g).unwrap(), target);
+            }
+            let decomp = decompose_zyz(target, 0);
+            let mut recon = [[(1.0, 0.0), (0.0, 0.0)], [(0.0, 0.0), (1.0, 0.0)]];
+            for g in &decomp {
+                recon = u2_mul(const_gate_u2(g).unwrap(), recon);
+            }
+            // Check |Tr(target^H * recon)| / 2 == 1.0 (exact equality up to global phase)
+            let mut tr = (0.0, 0.0);
+            for r in 0..2 {
+                for c in 0..2 {
+                    let t_conj = (target[r][c].0, -target[r][c].1);
+                    tr = c_add(tr, c_mul(t_conj, recon[r][c]));
+                }
+            }
+            let fidelity = 0.5 * c_abs(tr);
+            assert!(
+                (fidelity - 1.0).abs() < 1e-11,
+                "ZYZ fidelity mismatch: {fidelity}"
+            );
+        }
     }
 }

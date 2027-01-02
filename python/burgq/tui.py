@@ -634,7 +634,7 @@ def render_network_states_banner(
     try:
         from burgq import __version__ as _bq_ver
     except Exception:
-        _bq_ver = "3.0.0"
+        _bq_ver = "3.1.0"
     left.append(fg(theme.secondary_rgb, f"v{_bq_ver} // 13 crates", color))
 
     left_w = max(visible_len(line) for line in left)
@@ -734,7 +734,7 @@ def render_burgq_banner(
     try:
         from burgq import __version__ as _bq_ver
     except Exception:
-        _bq_ver = "3.0.0"
+        _bq_ver = "3.1.0"
     tag = (
         f"{PUBLISHER}  {icons.bullet}  Python  {icons.bullet}  Rust (13 crates)  "
         f"{icons.bullet}  Q#  {icons.bullet}  v{_bq_ver}"
@@ -826,16 +826,18 @@ def render_table(
     color: bool = True,
 ) -> list[str]:
     b = get_borders(ascii_only)
-    widths = [visible_len(h) for h in headers]
-    for row in rows:
+    clean_headers = [str(h).replace("\r", " ").replace("\n", " ") for h in headers]
+    clean_rows = [[str(cell).replace("\r", " ").replace("\n", " ") for cell in row] for row in rows]
+    widths = [visible_len(h) for h in clean_headers]
+    for row in clean_rows:
         for i, cell in enumerate(row):
             if i < len(widths):
                 widths[i] = max(widths[i], visible_len(cell))
-    hdr = "  ".join(fg_bold(theme.primary_rgb, pad_right(h, widths[i]), color) for i, h in enumerate(headers))
+    hdr = "  ".join(fg_bold(theme.primary_rgb, pad_right(h, widths[i]), color) for i, h in enumerate(clean_headers))
     sep = fg(theme.border_rgb, "  ".join(b.h * w for w in widths), color)
     out = [hdr, sep]
-    for row in rows:
-        out.append("  ".join(pad_right(cell, widths[i]) for i, cell in enumerate(row)))
+    for row in clean_rows:
+        out.append("  ".join(pad_right(cell, widths[i]) for i, cell in enumerate(row[: len(widths)])))
     return out
 
 
@@ -843,15 +845,23 @@ def render_sparkline(values: Sequence[float], *, ascii_only: bool = False) -> st
     if not values:
         return ""
     glyphs = "_.-~*#@" if ascii_only else "▁▂▃▄▅▆▇█"
-    lo = min(values)
-    hi = max(values)
+    finite = [float(v) for v in values if math.isfinite(float(v))]
+    if not finite:
+        return "?" * len(values)
+    lo = min(finite)
+    hi = max(finite)
     span = hi - lo
-    if span < 1e-12:
-        return glyphs[len(glyphs) // 2] * len(values)
+    mid_g = glyphs[len(glyphs) // 2]
     out = []
-    for v in values:
-        idx = int(round(((v - lo) / span) * (len(glyphs) - 1)))
-        out.append(glyphs[max(0, min(len(glyphs) - 1, idx))])
+    for raw_v in values:
+        v = float(raw_v)
+        if not math.isfinite(v):
+            out.append("?")
+        elif span < 1e-12:
+            out.append(mid_g)
+        else:
+            idx = int(round(((v - lo) / span) * (len(glyphs) - 1)))
+            out.append(glyphs[max(0, min(len(glyphs) - 1, idx))])
     return "".join(out)
 
 
@@ -870,7 +880,12 @@ def render_expval_bars(
     lbl_w = max((len(lbl) for lbl in labels), default=4)
     lines: list[str] = []
     for lbl, val in zip(labels, values):
-        v = max(-1.0, min(1.0, float(val)))
+        fv = float(val)
+        if not math.isfinite(fv):
+            bar = f"[{empty_ch * half_width}{fg(theme.border_rgb, axis_ch, color)}{empty_ch * half_width}]"
+            lines.append(f"{lbl:<{lbl_w}}  {bar}  {fg_bold(theme.error_rgb, str(fv), color)}")
+            continue
+        v = max(-1.0, min(1.0, fv))
         mag = int(round(abs(v) * half_width))
         if v < 0:
             left_bar = empty_ch * (half_width - mag) + fg(theme.accent_rgb, fill_ch * mag, color)
@@ -1080,12 +1095,17 @@ def render_studio_chrome(session: StudioSession, rust_info: dict[str, Any], max_
 
     # 1. Context line above the box
     threads = rust_info.get("rayon_threads", "?")
-    left_ctx = (
-        f"{PUBLISHER} {icons.bullet} Rust Core v{rust_info.get('crate_version', '3.0.0')} "
+    try:
+        from burgq import __version__ as _bq_ver
+    except Exception:
+        _bq_ver = "3.1.0"
+    right_ctx = f"{theme.label.upper()} mode {icons.bullet} Ctrl+T theme"
+    left_raw = (
+        f"{PUBLISHER} {icons.bullet} Rust Core v{rust_info.get('crate_version', _bq_ver)} "
         f"({threads} threads) {icons.bullet} /help"
     )
-    right_ctx = f"{theme.label.upper()} mode {icons.bullet} Ctrl+T theme"
-    gap_top = max(2, w - visible_len(left_ctx) - visible_len(right_ctx))
+    left_ctx = truncate_visible(left_raw, max(12, w - visible_len(right_ctx) - 2))
+    gap_top = max(1, w - visible_len(left_ctx) - visible_len(right_ctx))
     ctx_line = fg(theme.muted_rgb, left_ctx, c) + (" " * gap_top) + fg(theme.accent_rgb, right_ctx, c)
 
     # 2. Framed prompt box
@@ -1095,10 +1115,11 @@ def render_studio_chrome(session: StudioSession, rust_info: dict[str, Any], max_
     bot = fg(theme.border_rgb, f"{b.bl}{b.h * inner_w}{b.br}", c)
 
     # 3. Bottom 3-column status bar
-    cwd_s = truncate_visible(_format_cwd(), max(16, w // 3))
+    col_cap = max(12, (w - 4) // 3)
+    cwd_s = truncate_visible(_format_cwd(), col_cap)
     shot_s = f"{session.shots} shots" if session.shots is not None else "exact"
-    mid_s = f"{icons.backend} {session.backend} ({shot_s})"
-    right_s = f"{session.qubits}q {session.circuit} {icons.bullet} {max_budget_mb:.0f} MB"
+    mid_s = truncate_visible(f"{icons.backend} {session.backend} ({shot_s})", col_cap)
+    right_s = truncate_visible(f"{session.qubits}q {session.circuit} {icons.bullet} {max_budget_mb:.0f} MB", col_cap)
     free = max(2, w - visible_len(cwd_s) - visible_len(mid_s) - visible_len(right_s))
     g1 = free // 2
     g2 = free - g1
@@ -1123,6 +1144,7 @@ def _read_key_windows() -> str:
 
 
 def _read_key_posix() -> str:
+    import select
     import termios
     import tty
 
@@ -1131,9 +1153,19 @@ def _read_key_posix() -> str:
     try:
         tty.setraw(fd)
         ch = sys.stdin.read(1)
+        if not ch:
+            return "\x04"
         if ch == "\x1b":
-            seq = sys.stdin.read(2)
-            return {"[A": "UP", "[B": "DOWN", "[D": "LEFT", "[C": "RIGHT"}.get(seq, "")
+            rlist, _, _ = select.select([fd], [], [], 0.05)
+            if not rlist:
+                return ""
+            nxt = sys.stdin.read(1)
+            if nxt == "[":
+                rlist2, _, _ = select.select([fd], [], [], 0.05)
+                if rlist2:
+                    code = sys.stdin.read(1)
+                    return {"A": "UP", "B": "DOWN", "D": "LEFT", "C": "RIGHT"}.get(code, "")
+            return ""
         return ch
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
@@ -1159,7 +1191,9 @@ def read_framed_input(
     placeholder = "Type a /command (e.g. /circuit, /simulate, /train, /theme, /help)"
     buf: list[str] = []
     cursor = 0
-    hist = session.history or []
+    if session.history is None:
+        session.history = []
+    hist = session.history
     hist_idx = len(hist)
 
     chrome = render_studio_chrome(session, rust_info, max_budget_mb)

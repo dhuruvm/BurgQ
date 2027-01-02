@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import os
 import time
 from typing import Any
@@ -225,14 +226,16 @@ class IBMQuantumBackend(QuantumBackend):
         ledger: Any | None = None,
         cost_budget: Any | None = None,
     ) -> None:
+        if int(default_shots) < 1:
+            raise ValueError(f"default_shots must be >= 1, got {default_shots}")
         self.target_backend_name = backend_name
         self.channel = channel
         self.instance = instance
         self.optimization_level = optimization_level
-        self.default_shots = default_shots
+        self.default_shots = int(default_shots)
         self.ledger = ledger
         self.cost_budget = cost_budget
-        self._isa_cache: dict[tuple[str, str, int], dict[str, Any]] = {}
+        self._isa_cache: OrderedDict[tuple[str, str, int], dict[str, Any]] = OrderedDict()
         self._caps = BackendCapabilities(
             name=f"ibm_quantum:{backend_name or 'least_busy'}",
             provider="ibm_quantum",
@@ -357,6 +360,7 @@ class IBMQuantumBackend(QuantumBackend):
         key = (circuit.to_bhir_json("parameter_shift", self.name), str(target_id), int(level))
         cached = self._isa_cache.get(key)
         if cached is not None:
+            self._isa_cache.move_to_end(key)
             return cached
         qc, obs_list, in_params, w_params = circuit_spec_to_qiskit_symbolic(circuit)
         if target_backend is not None and qc.num_qubits > target_backend.num_qubits:
@@ -382,6 +386,8 @@ class IBMQuantumBackend(QuantumBackend):
             "isa_two_qubit_gates": two_q_ops,
         }
         self._isa_cache[key] = entry
+        while len(self._isa_cache) > 64:
+            self._isa_cache.popitem(last=False)
         return entry
 
     def _build_param_matrix(
@@ -389,8 +395,8 @@ class IBMQuantumBackend(QuantumBackend):
         isa_entry: dict[str, Any],
         batch_inputs: list[list[float]],
         weights: list[float],
-    ) -> list[list[float]]:
-        """Align `(x, w)` values to `isa_circuit.parameters` order for single-PUB broadcasting."""
+    ) -> Any:
+        """Align `(x, w)` values to `isa_circuit.parameters` shaped `(B, 1, P)` for EstimatorV2 `(B, M)` broadcasting."""
         import numpy as np
 
         isa_params = list(isa_entry["isa_circuit"].parameters)
@@ -407,7 +413,8 @@ class IBMQuantumBackend(QuantumBackend):
                 else:
                     row.append(0.0)
             rows.append(row)
-        return np.asarray(rows, dtype=np.float64).tolist()
+        arr = np.asarray(rows, dtype=np.float64)
+        return arr.reshape(len(batch_inputs), 1, len(isa_params))
 
     def _resolve_estimator_backend(self, min_qubits: int) -> Any:
         from qiskit_ibm_runtime import QiskitRuntimeService
@@ -451,8 +458,24 @@ class IBMQuantumBackend(QuantumBackend):
             )
 
         eff_shots = int(shots if shots is not None else self.default_shots)
+        if eff_shots < 1:
+            raise ValueError(f"shots must be >= 1, got {eff_shots}")
+        if not batch_inputs:
+            return ExecutionResult(
+                expectations=[],
+                forward_circuits=0,
+                backward_circuits=0,
+                total_shots=0,
+                circuit_depth=circuit.depth,
+                two_qubit_gates=circuit.two_qubit_gates,
+                execution_time_us=0,
+                backend_name=self.name,
+                is_hardware=True,
+                noise_active=True,
+                qwc_groups=max(1, len(circuit.qwc_groups())),
+            )
         if self.cost_budget is not None:
-            self.cost_budget.check_and_consume(shots=eff_shots * max(1, len(batch_inputs)), jobs=1)
+            self.cost_budget.check_and_consume(shots=eff_shots * len(batch_inputs), jobs=1)
 
         from qiskit_ibm_runtime import EstimatorV2
         from burgq.backends.ledger import retry_with_backoff
@@ -460,10 +483,10 @@ class IBMQuantumBackend(QuantumBackend):
         t0 = time.perf_counter()
         backend = self._resolve_estimator_backend(circuit.num_qubits)
         t_res = self.get_or_transpile_symbolic(circuit, target_backend=backend)
-        param_rows = self._build_param_matrix(t_res, batch_inputs, weights)
+        param_arr = self._build_param_matrix(t_res, batch_inputs, weights)
 
-        # Single-PUB broadcasting across the entire batch!
-        pub = (t_res["isa_circuit"], t_res["mapped_observables"], param_rows)
+        # Single-PUB broadcasting: observables (M,) x params (B, 1, P) -> exact (B, M) expectations!
+        pub = (t_res["isa_circuit"], t_res["mapped_observables"], param_arr)
         estimator = EstimatorV2(mode=backend)
         estimator.options.default_shots = eff_shots
         job = retry_with_backoff(lambda: estimator.run([pub]))
@@ -552,7 +575,7 @@ class IBMQuantumBackend(QuantumBackend):
         import numpy as np
         from burgq.backends.base import VJPResult
 
-        if method.lower() != "parameter_shift":
+        if method.lower() not in ("auto", "parameter_shift"):
             return super().execute_batch_vjp(
                 circuit, batch_inputs, weights, grad_outputs,
                 method=method, compute_input_grad=compute_input_grad, shots=shots,
@@ -564,8 +587,25 @@ class IBMQuantumBackend(QuantumBackend):
                 f"Live IBM Quantum VJP blocked: {auth.reason} BURG Q never fakes hardware results."
             )
 
-        # Build ALL shifted parameter vectors into a single batched EstimatorV2 PUB!
+        # Detect parameter reuse across multiple gates (e.g., data_reuploading): shifting a
+        # shared parameter vector entry would perturb multiple gates simultaneously, so fall back
+        # to exact per-gate circuit shifting via super().execute_batch_vjp.
         gates = circuit.gates_as_dicts()
+        param_usage: dict[tuple[str, int], int] = {}
+        for gate in gates:
+            param = gate["param"]
+            if param is None or param["type"] == "constant":
+                continue
+            pkey = (str(param["type"]), int(param["index"]))
+            param_usage[pkey] = param_usage.get(pkey, 0) + 1
+        if any(cnt > 1 for cnt in param_usage.values()):
+            return super().execute_batch_vjp(
+                circuit, batch_inputs, weights, grad_outputs,
+                method="parameter_shift", compute_input_grad=compute_input_grad, shots=shots,
+                seed=seed, epsilon=epsilon, perturbation=perturbation, spsa_samples=spsa_samples,
+            )
+
+        # Build ALL shifted parameter vectors into a single batched EstimatorV2 PUB!
         b_size = len(batch_inputs)
         n_w = circuit.num_weights
         n_x = circuit.num_inputs
@@ -582,6 +622,8 @@ class IBMQuantumBackend(QuantumBackend):
             if not is_weight and not compute_input_grad:
                 continue
             scale = float(param["scale"])
+            if abs(scale) < 1e-15:
+                continue
             p_idx = int(param["index"])
             kind = gate["kind"]
             if kind in ("Rx", "Ry", "Rz", "Rxx", "Ryy", "Rzz"):
@@ -600,9 +642,9 @@ class IBMQuantumBackend(QuantumBackend):
                     x_s = list(batch_inputs[bi])
                     w_s = list(weights)
                     if is_weight:
-                        w_s[p_idx] += delta / max(1e-12, scale)
+                        w_s[p_idx] += delta / scale
                     else:
-                        x_s[p_idx] += delta / max(1e-12, scale)
+                        x_s[p_idx] += delta / scale
                     param_configs.append((x_s, w_s))
                     shift_meta.append((is_weight, p_idx, coeff * scale, bi))
 
@@ -617,6 +659,8 @@ class IBMQuantumBackend(QuantumBackend):
             )
 
         eff_shots = int(shots if shots is not None else self.default_shots)
+        if eff_shots < 1:
+            raise ValueError(f"shots must be >= 1, got {eff_shots}")
         if self.cost_budget is not None:
             self.cost_budget.check_and_consume(shots=eff_shots * len(param_configs), jobs=1)
 
@@ -636,9 +680,10 @@ class IBMQuantumBackend(QuantumBackend):
             ]
             for xs, ws in param_configs
         ]
+        param_arr = np.asarray(rows, dtype=np.float64).reshape(len(param_configs), 1, len(isa_params))
         estimator = EstimatorV2(mode=backend)
         estimator.options.default_shots = eff_shots
-        job = retry_with_backoff(lambda: estimator.run([(t_res["isa_circuit"], t_res["mapped_observables"], rows)]))
+        job = retry_with_backoff(lambda: estimator.run([(t_res["isa_circuit"], t_res["mapped_observables"], param_arr)]))
         evs_np = np.asarray(job.result()[0].data.evs, dtype=np.float64)
         if evs_np.ndim == 1:
             evs_np = evs_np.reshape(1, -1)

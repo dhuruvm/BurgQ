@@ -11,8 +11,9 @@ Upgrades over v2:
 
 from __future__ import annotations
 
+import contextlib
 import copy
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
 import torch
@@ -26,14 +27,44 @@ from burgq.llm.adapters import disable_adapters, has_adapters
 from burgq.memory import memory_budget
 
 
-def _build_ref_model(model: nn.Module, device: torch.device) -> tuple[nn.Module | None, bool]:
-    """Return `(ref_model, uses_adapter_bypass)` — avoids `copy.deepcopy` when PEFT adapters exist."""
+def _build_ref_model(
+    model: nn.Module, device: torch.device
+) -> tuple[nn.Module | None, bool, dict[str, torch.Tensor] | None]:
+    """Return `(ref_model, uses_adapter_bypass, ref_state_snapshot)`.
+
+    Avoids `copy.deepcopy` when PEFT adapters exist AND falls back cleanly to a CPU state-dict
+    snapshot when a model contains non-deepcopyable Rust PyO3 handles (e.g., `QuantumLayer`).
+    """
     if has_adapters(model):
-        return None, True
-    ref = copy.deepcopy(model).to(device).eval()
-    for p in ref.parameters():
-        p.requires_grad_(False)
-    return ref, False
+        return None, True, None
+    try:
+        ref = copy.deepcopy(model).to(device).eval()
+        for p in ref.parameters():
+            p.requires_grad_(False)
+        return ref, False, None
+    except Exception:
+        snap = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        return None, False, snap
+
+
+@contextlib.contextmanager
+def _eval_mode(model: nn.Module) -> Iterator[None]:
+    was_training = model.training
+    model.eval()
+    try:
+        yield
+    finally:
+        model.train(was_training)
+
+
+@contextlib.contextmanager
+def _temporary_state(model: nn.Module, snapshot: dict[str, torch.Tensor], device: torch.device) -> Iterator[None]:
+    cur = {k: v.detach().clone() for k, v in model.state_dict().items()}
+    try:
+        model.load_state_dict({k: v.to(device=device) for k, v in snapshot.items()}, strict=False)
+        yield
+    finally:
+        model.load_state_dict(cur, strict=False)
 
 
 def _token_logprobs(
@@ -42,14 +73,24 @@ def _token_logprobs(
     prompt_lens: Sequence[int] | None = None,
     *,
     pixel_values: torch.Tensor | None = None,
+    pad_id: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return `(per_token_logprobs, completion_mask)` for shifted target tokens."""
+    """Return `(per_token_logprobs, completion_mask)` for shifted target tokens.
+
+    Aligns logits cleanly even when a VLM prepends visual prefix embeddings (`logits.shape[1] > seq_len`)
+    and excludes trailing `pad_id` padding positions from the completion mask.
+    """
     if pixel_values is not None:
         out = model(input_ids, pixel_values=pixel_values)
     else:
         out = model(input_ids)
     logits = out["logits"] if isinstance(out, dict) else out
-    shift_logits = logits[:, :-1, :].float()
+    seq_len = int(input_ids.shape[1])
+    if seq_len < 2:
+        empty = logits.new_zeros((input_ids.shape[0], 0), dtype=torch.float32)
+        return empty, empty
+    # Slice the last `seq_len` positions before shifting so prepended VLM visual tokens align cleanly.
+    shift_logits = logits[:, -seq_len:-1, :].float()
     shift_targets = input_ids[:, 1:]
     log_probs = F.log_softmax(shift_logits, dim=-1)
     tok_lp = torch.gather(log_probs, dim=-1, index=shift_targets.unsqueeze(-1)).squeeze(-1)
@@ -59,6 +100,8 @@ def _token_logprobs(
         for b, pl in enumerate(prompt_lens):
             cut = max(0, int(pl) - 1)
             mask[b, :cut] = 0.0
+    if pad_id is not None:
+        mask = mask * (shift_targets != int(pad_id)).to(dtype=mask.dtype)
     return tok_lp, mask
 
 
@@ -69,9 +112,12 @@ def _sequence_logprob(
     *,
     average: bool = False,
     pixel_values: torch.Tensor | None = None,
+    pad_id: int | None = None,
 ) -> torch.Tensor:
     """Compute per-sequence summed (or length-normalized) completion log-probabilities."""
-    tok_lp, mask = _token_logprobs(model, input_ids, prompt_lens, pixel_values=pixel_values)
+    tok_lp, mask = _token_logprobs(
+        model, input_ids, prompt_lens, pixel_values=pixel_values, pad_id=pad_id
+    )
     masked = tok_lp * mask
     if average:
         return masked.sum(dim=-1) / mask.sum(dim=-1).clamp(min=1.0)
@@ -117,6 +163,8 @@ class SFTTrainer:
         self.max_grad_norm = float(max_grad_norm)
         self.memory_budget_mb = memory_budget_mb
         self._params = [p for p in self.model.parameters() if p.requires_grad]
+        if not self._params:
+            raise ValueError("SFTTrainer requires at least one trainable parameter (requires_grad=True).")
         self.optimizer = torch.optim.AdamW(self._params, lr=lr, weight_decay=weight_decay)
 
     def train(self, epochs: int = 1) -> list[dict[str, float]]:
@@ -188,20 +236,27 @@ class DPOTrainer:
         self.gamma = float(gamma)
         self.ref_model: nn.Module | None = None
         self._use_adapter_bypass: bool = False
+        self._ref_snapshot: dict[str, torch.Tensor] | None = None
         if loss_type == "dpo":
-            self.ref_model, self._use_adapter_bypass = _build_ref_model(self.model, self.device)
+            self.ref_model, self._use_adapter_bypass, self._ref_snapshot = _build_ref_model(self.model, self.device)
         self._params = [p for p in self.model.parameters() if p.requires_grad]
+        if not self._params:
+            raise ValueError("DPOTrainer requires at least one trainable parameter (requires_grad=True).")
         self.optimizer = torch.optim.AdamW(self._params, lr=lr)
 
-    def _ref_logprob(self, seq_t: torch.Tensor, p_lens: Sequence[int]) -> torch.Tensor:
+    def _ref_logprob(self, seq_t: torch.Tensor, p_lens: Sequence[int], pad_id: int) -> torch.Tensor:
         with torch.no_grad(), self.amp.autocast():
             if self._use_adapter_bypass:
-                with disable_adapters(self.model):
-                    return _sequence_logprob(self.model, seq_t, p_lens)
+                with _eval_mode(self.model), disable_adapters(self.model):
+                    return _sequence_logprob(self.model, seq_t, p_lens, pad_id=pad_id)
+            if self._ref_snapshot is not None:
+                with _eval_mode(self.model), _temporary_state(self.model, self._ref_snapshot, self.device):
+                    return _sequence_logprob(self.model, seq_t, p_lens, pad_id=pad_id)
             assert self.ref_model is not None
-            return _sequence_logprob(self.ref_model, seq_t, p_lens)
+            return _sequence_logprob(self.ref_model, seq_t, p_lens, pad_id=pad_id)
 
     def train(self, pairs: Sequence[dict[str, str]], *, epochs: int = 1, batch_size: int = 4) -> list[dict[str, float]]:
+        batch_size = max(1, int(batch_size))
         pad_id = int(getattr(self.tokenizer, "pad_token_id", 0) or 0)
         history: list[dict[str, float]] = []
         for ep in range(1, epochs + 1):
@@ -226,24 +281,24 @@ class DPOTrainer:
 
                 with self.amp.autocast():
                     if self.loss_type == "dpo":
-                        pol_c = _sequence_logprob(self.model, c_t, p_lens)
-                        pol_r = _sequence_logprob(self.model, r_t, p_lens)
-                        ref_c = self._ref_logprob(c_t, p_lens)
-                        ref_r = self._ref_logprob(r_t, p_lens)
+                        pol_c = _sequence_logprob(self.model, c_t, p_lens, pad_id=pad_id)
+                        pol_r = _sequence_logprob(self.model, r_t, p_lens, pad_id=pad_id)
+                        ref_c = self._ref_logprob(c_t, p_lens, pad_id)
+                        ref_r = self._ref_logprob(r_t, p_lens, pad_id)
                         margin = self.beta * ((pol_c - ref_c) - (pol_r - ref_r))
                         loss = -F.logsigmoid(margin).mean()
                     elif self.loss_type == "simpo":
-                        pol_c = _sequence_logprob(self.model, c_t, p_lens, average=True)
-                        pol_r = _sequence_logprob(self.model, r_t, p_lens, average=True)
+                        pol_c = _sequence_logprob(self.model, c_t, p_lens, average=True, pad_id=pad_id)
+                        pol_r = _sequence_logprob(self.model, r_t, p_lens, average=True, pad_id=pad_id)
                         margin = self.beta * (pol_c - pol_r) - self.gamma
                         loss = -F.logsigmoid(margin).mean()
-                    else:  # ORPO
-                        pol_c = _sequence_logprob(self.model, c_t, p_lens, average=True)
-                        pol_r = _sequence_logprob(self.model, r_t, p_lens, average=True)
+                    else:  # ORPO (log-space stable log-odds via expm1)
+                        pol_c = _sequence_logprob(self.model, c_t, p_lens, average=True, pad_id=pad_id)
+                        pol_r = _sequence_logprob(self.model, r_t, p_lens, average=True, pad_id=pad_id)
                         sft_loss = -pol_c.mean()
-                        odds_c = pol_c.exp().clamp(1e-6, 1.0 - 1e-6)
-                        odds_r = pol_r.exp().clamp(1e-6, 1.0 - 1e-6)
-                        log_odds = torch.log(odds_c / (1.0 - odds_c)) - torch.log(odds_r / (1.0 - odds_r))
+                        log_1m_c = torch.log((-torch.expm1(pol_c.clamp(max=-1e-7))).clamp(min=1e-12))
+                        log_1m_r = torch.log((-torch.expm1(pol_r.clamp(max=-1e-7))).clamp(min=1e-12))
+                        log_odds = (pol_c - log_1m_c) - (pol_r - log_1m_r)
                         margin = log_odds
                         loss = sft_loss - self.beta * F.logsigmoid(log_odds).mean()
 
@@ -291,8 +346,10 @@ class GRPOTrainer:
         self.clip_eps_low = float(clip_eps_low)
         self.clip_eps_high = float(clip_eps_high)
         self.temperature = float(temperature)
-        self.ref_model, self._use_adapter_bypass = _build_ref_model(self.model, self.device)
+        self.ref_model, self._use_adapter_bypass, self._ref_snapshot = _build_ref_model(self.model, self.device)
         self._params = [p for p in self.model.parameters() if p.requires_grad]
+        if not self._params:
+            raise ValueError("GRPOTrainer requires at least one trainable parameter (requires_grad=True).")
         self.optimizer = torch.optim.AdamW(self._params, lr=lr)
 
     def _ref_token_lp(
@@ -303,7 +360,11 @@ class GRPOTrainer:
     ) -> torch.Tensor:
         with torch.no_grad(), self.amp.autocast():
             if self._use_adapter_bypass:
-                with disable_adapters(self.model):
+                with _eval_mode(self.model), disable_adapters(self.model):
+                    ref_tok, _ = _token_logprobs(self.model, full_ids, p_lens, pixel_values=pixel_values)
+                    return ref_tok
+            if self._ref_snapshot is not None:
+                with _eval_mode(self.model), _temporary_state(self.model, self._ref_snapshot, self.device):
                     ref_tok, _ = _token_logprobs(self.model, full_ids, p_lens, pixel_values=pixel_values)
                     return ref_tok
             assert self.ref_model is not None
@@ -452,7 +513,10 @@ class GSPOTrainer(GRPOTrainer):
                 with torch.no_grad(), self.amp.autocast():
                     old_seq = _sequence_logprob(self.model, full_ids, p_lens, average=True, pixel_values=pv_grp)
                     if self._use_adapter_bypass:
-                        with disable_adapters(self.model):
+                        with _eval_mode(self.model), disable_adapters(self.model):
+                            ref_seq = _sequence_logprob(self.model, full_ids, p_lens, average=True, pixel_values=pv_grp)
+                    elif self._ref_snapshot is not None:
+                        with _eval_mode(self.model), _temporary_state(self.model, self._ref_snapshot, self.device):
                             ref_seq = _sequence_logprob(self.model, full_ids, p_lens, average=True, pixel_values=pv_grp)
                     else:
                         assert self.ref_model is not None
@@ -502,11 +566,14 @@ class KTOTrainer:
         self.amp.prepare_model(self.model)
         self.tokenizer = tokenizer
         self.beta = float(beta)
-        self.ref_model, self._use_adapter_bypass = _build_ref_model(self.model, self.device)
+        self.ref_model, self._use_adapter_bypass, self._ref_snapshot = _build_ref_model(self.model, self.device)
         self._params = [p for p in self.model.parameters() if p.requires_grad]
+        if not self._params:
+            raise ValueError("KTOTrainer requires at least one trainable parameter (requires_grad=True).")
         self.optimizer = torch.optim.AdamW(self._params, lr=lr)
 
     def train(self, items: Sequence[dict[str, Any]], *, epochs: int = 1, batch_size: int = 4) -> list[dict[str, float]]:
+        batch_size = max(1, int(batch_size))
         pad_id = int(getattr(self.tokenizer, "pad_token_id", 0) or 0)
         history: list[dict[str, float]] = []
         for ep in range(1, epochs + 1):
@@ -527,14 +594,17 @@ class KTOTrainer:
                 )
                 t_batch = _pad_batch(seqs, pad_id, self.device)
                 with self.amp.autocast():
-                    pol_lp = _sequence_logprob(self.model, t_batch, p_lens)
+                    pol_lp = _sequence_logprob(self.model, t_batch, p_lens, pad_id=pad_id)
                     with torch.no_grad():
                         if self._use_adapter_bypass:
-                            with disable_adapters(self.model):
-                                ref_lp = _sequence_logprob(self.model, t_batch, p_lens)
+                            with _eval_mode(self.model), disable_adapters(self.model):
+                                ref_lp = _sequence_logprob(self.model, t_batch, p_lens, pad_id=pad_id)
+                        elif self._ref_snapshot is not None:
+                            with _eval_mode(self.model), _temporary_state(self.model, self._ref_snapshot, self.device):
+                                ref_lp = _sequence_logprob(self.model, t_batch, p_lens, pad_id=pad_id)
                         else:
                             assert self.ref_model is not None
-                            ref_lp = _sequence_logprob(self.ref_model, t_batch, p_lens)
+                            ref_lp = _sequence_logprob(self.ref_model, t_batch, p_lens, pad_id=pad_id)
                     kl_ref = (pol_lp - ref_lp).detach().mean().clamp(min=0.0)
                     kto_val = signs * self.beta * ((pol_lp - ref_lp) - kl_ref)
                     loss = (1.0 - torch.sigmoid(kto_val)).mean()

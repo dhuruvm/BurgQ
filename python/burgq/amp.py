@@ -68,13 +68,21 @@ class AMPOrchestrator:
         return promoted
 
     def clear_stale_fp16_grads(self, model: nn.Module) -> None:
+        if not self.use_grad_scaler:
+            return
         for p in model.parameters():
-            if p.grad is not None and p.grad.dtype == torch.float16 and self.use_grad_scaler:
+            if p.grad is not None and p.grad.dtype == torch.float16:
+                if p.dtype == torch.float16:
+                    p.data = p.data.float()
                 p.grad = p.grad.float()
 
     @contextlib.contextmanager
     def autocast(self) -> Iterator[None]:
         if self.compute_dtype is None:
+            yield
+            return
+        if self.device.type == "cpu" and self.compute_dtype == torch.float16:
+            # PyTorch CPU autocast only supports bfloat16; run fp32 cleanly on CPU.
             yield
             return
         with torch.autocast(device_type=self.device.type, dtype=self.compute_dtype):
@@ -89,23 +97,26 @@ class AMPOrchestrator:
     def step(
         self,
         optimizer: torch.optim.Optimizer,
-        params: list[torch.nn.Parameter],
+        params: Any,
         *,
         max_grad_norm: float | None = 1.0,
     ) -> None:
+        param_list = list(params)
         if self.scaler is not None:
-            # Guarantee no stray fp16 grad ever crashes GradScaler.unscale_()
-            for p in params:
+            # Guarantee no stray fp16 param/grad ever crashes GradScaler.unscale_()
+            for p in param_list:
                 if p.grad is not None and p.grad.dtype == torch.float16:
+                    if p.dtype == torch.float16:
+                        p.data = p.data.float()
                     p.grad = p.grad.float()
             self.scaler.unscale_(optimizer)
             if max_grad_norm is not None and max_grad_norm > 0.0:
-                torch.nn.utils.clip_grad_norm_(params, max_grad_norm)
+                torch.nn.utils.clip_grad_norm_(param_list, max_grad_norm)
             self.scaler.step(optimizer)
             self.scaler.update()
         else:
             if max_grad_norm is not None and max_grad_norm > 0.0:
-                torch.nn.utils.clip_grad_norm_(params, max_grad_norm)
+                torch.nn.utils.clip_grad_norm_(param_list, max_grad_norm)
             optimizer.step()
 
     def summary(self) -> dict[str, Any]:

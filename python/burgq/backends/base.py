@@ -127,9 +127,30 @@ class QuantumBackend(abc.ABC):
         n_w = circuit.num_weights
         n_x = circuit.num_inputs
         b_size = len(batch_inputs)
+        if len(grad_outputs) != b_size:
+            raise ValueError(
+                f"grad_outputs batch size ({len(grad_outputs)}) != batch_inputs size ({b_size})"
+            )
+        if not math.isfinite(epsilon) or float(epsilon) <= 0.0:
+            raise ValueError(f"epsilon must be finite and > 0, got {epsilon}")
+        if not math.isfinite(perturbation) or float(perturbation) <= 0.0:
+            raise ValueError(f"perturbation must be finite and > 0, got {perturbation}")
+        if int(spsa_samples) < 1:
+            raise ValueError(f"spsa_samples must be >= 1, got {spsa_samples}")
         grad_w = [0.0] * n_w
         grad_x = [[0.0] * n_x for _ in range(b_size)] if compute_input_grad else None
         method_l = method.lower()
+        if method_l == "auto":
+            method_l = "parameter_shift"
+        if b_size == 0:
+            return VJPResult(
+                grad_weights=grad_w,
+                grad_inputs=grad_x,
+                backward_circuits=0,
+                total_shots=0,
+                execution_time_us=0,
+                backend_name=self.name,
+            )
         backward_circuits = 0
         total_shots = 0
 

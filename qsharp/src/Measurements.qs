@@ -22,7 +22,6 @@ namespace BurgQ.Measurements {
             ApplyPauliBasisRotation(p, qs[i]);
             set results += [MResetZ(qs[i])];
         }
-        ResetAll(qs);
         return results;
     }
 
@@ -34,7 +33,11 @@ namespace BurgQ.Measurements {
     /// Compute parity eigenvalue (+1.0 or -1.0) over the specified qubit subset.
     function SubsetParity(results : Result[], qubits : Int[]) : Double {
         mutable parity = 1.0;
+        let n = Length(results);
         for q in qubits {
+            if q < 0 or q >= n {
+                fail $"SubsetParity qubit index {q} out of bounds for {n} results";
+            }
             if results[q] == One {
                 set parity = -parity;
             }

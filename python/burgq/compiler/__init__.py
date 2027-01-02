@@ -54,6 +54,8 @@ def compile_circuit(
     optimize: bool = True,
 ) -> CompiledCircuitArtifact:
     """Validate, optionally optimize, and emit BHIR/MLIR artifacts for a circuit."""
+    if shots is not None and int(shots) < 1:
+        raise CompilerError(f"shots must be >= 1 when specified, got {shots}")
     resolved_grad = gradient_method.lower()
     if resolved_grad == "auto":
         if supports_torch_autograd and shots is None:

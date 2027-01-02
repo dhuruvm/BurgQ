@@ -70,7 +70,7 @@ class ClassicalSelfAttention(nn.Module):
         scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_head)
         if attn_mask is not None:
             scores = scores.masked_fill(attn_mask == 0, float("-inf"))
-        w = self.drop(F.softmax(scores, dim=-1))
+        w = self.drop(torch.nan_to_num(F.softmax(scores, dim=-1), nan=0.0))
         out = torch.matmul(w, v).permute(0, 2, 1, 3).contiguous().view(bsz, seq_len, self.d_model)
         return self.out_proj(out)
 
@@ -148,6 +148,10 @@ class ClassicalTransformerBaseline(nn.Module):
 
     def forward(self, x: torch.Tensor, attn_mask: torch.Tensor | None = None) -> torch.Tensor:
         seq_len = x.shape[1]
+        if seq_len > self.pos_embed.shape[1]:
+            raise ValueError(
+                f"Input seq_len ({seq_len}) exceeds ClassicalTransformerBaseline max_seq_len ({self.pos_embed.shape[1]})"
+            )
         h = self.token_embed(x) + self.pos_embed[:, :seq_len, :]
         h = self.drop(h)
         for blk in self.blocks:

@@ -24,13 +24,13 @@ from burgq.backends.qsharp_backend import QSharpBackend
 from burgq.backends.simulator import (
     CliffordSimulatorBackend,
     NoisySimulatorBackend,
+    RustMPSBackend,
     RustSimulatorBackend,
 )
 from burgq.errors import BackendError, BackendUnavailableError
 
 try:
     from burgq.backends.torch_backend import (
-        RustMPSBackend,
         TorchMPSBackend,
         TorchNoisyBackend,
         TorchStatevectorBackend,
@@ -45,7 +45,6 @@ except ImportError:
             "PyTorch backends require the optional 'torch' extra. Install with: pip install \"burgq[torch]\""
         )
 
-    RustMPSBackend = _missing_torch  # type: ignore[assignment,misc]
     TorchMPSBackend = _missing_torch  # type: ignore[assignment,misc]
     TorchNoisyBackend = _missing_torch  # type: ignore[assignment,misc]
     TorchStatevectorBackend = _missing_torch  # type: ignore[assignment,misc]

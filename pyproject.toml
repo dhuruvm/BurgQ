@@ -4,8 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "burgq"
-version = "3.0.2"
-description = "BURG Q — Industrial Hybrid Quantum-Classical AI, VLM, Agentic & FTQC/QEC Library (Python, Rust, Q#)"
+version = "3.1.0"
+description = "BURG Q LTS — Industrial Hybrid Quantum-Classical AI, VLM, Agentic & FTQC/QEC Library (Python, Rust, Q#)"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -114,7 +114,9 @@ manifest-path = "rust/bindings/Cargo.toml"
 python-source = "python"
 module-name = "burgq._burgq_core"
 features = ["extension-module"]
-include = ["qsharp/**/*"]
+include = [
+    { path = "qsharp/**/*", format = "sdist" },
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
