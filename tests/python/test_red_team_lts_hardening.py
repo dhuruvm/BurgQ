@@ -458,10 +458,11 @@ def test_rust_v310_zyz_parser_qldpc_hnsw_and_prefix_auth(tmp_path: Path) -> None
     with pytest.raises(CheckpointIntegrityError):
         load_checkpoint_v3(tampered, m, expected_pubkey_hex=vk)
 
-    # 6. HnswIndex rejects non-finite NaN vectors cleanly instead of panicking
-    idx = _burgq_core.HnswIndex(4, 16, 4, 16)
+    # 6. RustHnswIndex rejects non-finite NaN vectors cleanly instead of panicking
+    idx = _burgq_core.RustHnswIndex(4, 16, 16, 42)
+    nan_vec = np.asarray([float("nan"), 0.0, 0.0, 1.0], dtype="<f4").tobytes()
     with pytest.raises(ValueError):
-        idx.insert(0, [float("nan"), 0.0, 0.0, 1.0])
+        idx.insert_batch_bytes(nan_vec, 1)
 
 
 # ---------------------------------------------------------------------------

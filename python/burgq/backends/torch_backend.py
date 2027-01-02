@@ -10,7 +10,6 @@ and **CPUs** without requiring quantum hardware — with:
 
 from __future__ import annotations
 
-from collections import OrderedDict
 import math
 import time
 from typing import Any
@@ -319,7 +318,7 @@ class TorchStatevectorBackend(QuantumBackend):
         self._name = name
         self.device = resolve_torch_device(device)
         self.precision = precision
-        self._mask_cache: OrderedDict[tuple[Any, ...], list[list[tuple[float, torch.Tensor, torch.Tensor]]]] = OrderedDict()
+        self._mask_cache: dict[tuple[Any, ...], list[list[tuple[float, torch.Tensor, torch.Tensor]]]] = {}
         self._caps = BackendCapabilities(
             name=name,
             provider="burgq_torch",
@@ -357,12 +356,11 @@ class TorchStatevectorBackend(QuantumBackend):
             str(device),
         )
         if key in self._mask_cache:
-            self._mask_cache.move_to_end(key)
             return self._mask_cache[key]
         masks = _build_pauli_masks(obs_dicts, n_q, c_dtype, device)
+        if len(self._mask_cache) >= _MAX_MASK_CACHE:
+            self._mask_cache.pop(next(iter(self._mask_cache)))
         self._mask_cache[key] = masks
-        while len(self._mask_cache) > _MAX_MASK_CACHE:
-            self._mask_cache.popitem(last=False)
         return masks
 
     def forward_tensor(
@@ -539,7 +537,7 @@ class TorchNoisyBackend(QuantumBackend):
         self.phase_damping = float(phase_damping)
         self.amplitude_damping = float(amplitude_damping)
         self.readout_error = float(readout_error)
-        self._mask_cache: OrderedDict[tuple[Any, ...], list[list[tuple[float, torch.Tensor, torch.Tensor]]]] = OrderedDict()
+        self._mask_cache: dict[tuple[Any, ...], list[list[tuple[float, torch.Tensor, torch.Tensor]]]] = {}
         self._caps = BackendCapabilities(
             name=name,
             provider="burgq_torch_kraus",
@@ -724,12 +722,10 @@ class TorchNoisyBackend(QuantumBackend):
             c_dtype,
             str(device),
         )
-        if mkey in self._mask_cache:
-            self._mask_cache.move_to_end(mkey)
-        else:
+        if mkey not in self._mask_cache:
+            if len(self._mask_cache) >= _MAX_MASK_CACHE:
+                self._mask_cache.pop(next(iter(self._mask_cache)))
             self._mask_cache[mkey] = _build_pauli_masks(obs_list, n_q, c_dtype, device)
-            while len(self._mask_cache) > _MAX_MASK_CACHE:
-                self._mask_cache.popitem(last=False)
         masks = self._mask_cache[mkey]
         idx = torch.arange(dim, device=device)
         cols = []
