@@ -383,12 +383,12 @@ fn thin_qr_mgs(rows: usize, cols: usize, mat: &[Complex64]) -> (Vec<Complex64>, 
         for _pass in 0..2 {
             for j in 0..out_k {
                 let mut proj = ZERO;
-                for row in 0..rows {
-                    proj += q[row * k + j].conj() * w[row];
+                for (row, &w_r) in w.iter().enumerate() {
+                    proj += q[row * k + j].conj() * w_r;
                 }
                 r[j * cols + c] += proj;
-                for row in 0..rows {
-                    w[row] -= proj * q[row * k + j];
+                for (row, w_r) in w.iter_mut().enumerate() {
+                    *w_r -= proj * q[row * k + j];
                 }
             }
         }
@@ -398,8 +398,8 @@ fn thin_qr_mgs(rows: usize, cols: usize, mat: &[Complex64]) -> (Vec<Complex64>, 
             if norm > 1e-14 {
                 r[out_k * cols + c] = Complex64::new(norm, 0.0);
                 let inv = 1.0 / norm;
-                for row in 0..rows {
-                    q[row * k + out_k] = w[row] * inv;
+                for (row, &w_r) in w.iter().enumerate() {
+                    q[row * k + out_k] = w_r * inv;
                 }
                 out_k += 1;
             }

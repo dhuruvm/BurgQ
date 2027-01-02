@@ -742,8 +742,7 @@ fn strip_outer_parens(mut s: &str) -> &str {
 fn find_param_ref(e: &str) -> Option<(usize, usize, bool, usize)> {
     // Match `x_<digits>`, `w_<digits>`, `x[<digits>]`, `w[<digits>]`
     let bytes = e.as_bytes();
-    for i in 0..bytes.len() {
-        let ch = bytes[i];
+    for (i, &ch) in bytes.iter().enumerate() {
         if (ch == b'x' || ch == b'w') && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')) {
             let is_in = ch == b'x';
             if i + 1 < bytes.len() && bytes[i + 1] == b'_' {
@@ -788,12 +787,10 @@ fn parse_qasm_param(
             BurgQCoreError::IncompatibleConfiguration(format!("Parameter index overflow in '{expr}'"))
         })?;
         let prefix = e[..start].trim();
-        let scale = if prefix.is_empty() {
+        let scale = if prefix.is_empty() || prefix == "+" {
             1.0
         } else if prefix == "-" {
             -1.0
-        } else if prefix == "+" {
-            1.0
         } else if let Some(lhs) = prefix.strip_suffix('*') {
             parse_qasm_angle_literal(lhs.trim())?
         } else {

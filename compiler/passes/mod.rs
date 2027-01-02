@@ -800,7 +800,7 @@ pub fn fold_circuit_fractional(
     scale_factor: f64,
 ) -> Result<CircuitSpec, BurgQCoreError> {
     circuit.validate()?;
-    if !scale_factor.is_finite() || scale_factor < 1.0 || scale_factor > MAX_FOLDED_GATES as f64 {
+    if !scale_factor.is_finite() || !(1.0..=MAX_FOLDED_GATES as f64).contains(&scale_factor) {
         return Err(BurgQCoreError::IncompatibleConfiguration(format!(
             "Fractional folding scale_factor must be finite and in [1.0, {MAX_FOLDED_GATES}], got {scale_factor}"
         )));
@@ -994,10 +994,10 @@ mod tests {
             }
             // Check |Tr(target^H * recon)| / 2 == 1.0 (exact equality up to global phase)
             let mut tr = (0.0, 0.0);
-            for r in 0..2 {
-                for c in 0..2 {
-                    let t_conj = (target[r][c].0, -target[r][c].1);
-                    tr = c_add(tr, c_mul(t_conj, recon[r][c]));
+            for (t_row, r_row) in target.iter().zip(recon.iter()) {
+                for (&t_val, &r_val) in t_row.iter().zip(r_row.iter()) {
+                    let t_conj = (t_val.0, -t_val.1);
+                    tr = c_add(tr, c_mul(t_conj, r_val));
                 }
             }
             let fidelity = 0.5 * c_abs(tr);

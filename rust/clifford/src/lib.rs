@@ -451,7 +451,7 @@ struct CssParityCode {
 }
 
 fn build_rotated_surface_code(d: usize) -> Result<CssParityCode, BurgQCoreError> {
-    if d < 3 || d % 2 == 0 || d > 255 {
+    if !(3..=255).contains(&d) || d % 2 == 0 {
         return Err(BurgQCoreError::IncompatibleConfiguration(format!(
             "Rotated surface code distance must be an odd integer in 3..=255, got {d}"
         )));
@@ -555,8 +555,8 @@ fn gf2_nullspace(rows: &[Vec<u64>], n_cols: usize) -> Vec<Vec<u64>> {
         }
     }
     let mut ns = Vec::new();
-    for f in 0..n_cols {
-        if is_pivot[f] {
+    for (f, &piv) in is_pivot.iter().enumerate() {
+        if piv {
             continue;
         }
         let mut v = vec![0u64; words];
@@ -669,14 +669,15 @@ fn build_bivariate_bicycle_qldpc(n_code: usize) -> Result<CssParityCode, BurgQCo
             lz_bits.swap(i, piv);
             let lx_i = lx_bits[i].clone();
             let lz_i = lz_bits[i].clone();
-            for t in 0..k {
-                if t != i {
-                    if gf2_dot(&lx_bits[t], &lz_i) == 1 {
-                        gf2_xor_in_place(&mut lx_bits[t], &lx_i);
-                    }
-                    if gf2_dot(&lx_i, &lz_bits[t]) == 1 {
-                        gf2_xor_in_place(&mut lz_bits[t], &lz_i);
-                    }
+            for (t, (lx_t, lz_t)) in lx_bits.iter_mut().zip(lz_bits.iter_mut()).enumerate() {
+                if t == i {
+                    continue;
+                }
+                if gf2_dot(lx_t, &lz_i) == 1 {
+                    gf2_xor_in_place(lx_t, &lx_i);
+                }
+                if gf2_dot(&lx_i, lz_t) == 1 {
+                    gf2_xor_in_place(lz_t, &lz_i);
                 }
             }
         }
